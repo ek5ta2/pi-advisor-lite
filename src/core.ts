@@ -39,6 +39,7 @@ export interface AdvisorConfig {
   maxContextChars: number;
   maxOutputTokens: number;
   timeoutMs: number;
+  autoReview: boolean;
 }
 
 export interface AdvisorConfigStore {
@@ -85,6 +86,7 @@ export function normalizeConfig(raw: unknown): AdvisorConfig {
     maxContextChars: clampInteger(value.maxContextChars, 120000, 8000, 400000),
     maxOutputTokens: clampInteger(value.maxOutputTokens, 1000, 256, 4000),
     timeoutMs: clampInteger(value.timeoutMs, 300000, 30000, 300000),
+    autoReview: value.autoReview !== false,
   };
 }
 
@@ -288,12 +290,133 @@ export function createAdvisorCore(
     return { ref, model } as const;
   };
 
+  type ReviewOutcome =
+    | { ok: true; ref: string; text: string; stopReason?: string; contextTruncated: boolean; usage?: unknown }
+    | { ok: false; error: string; ref?: string };
+
+  const runReview = async (ctx: ExtensionContext, params: AdvisorToolArgs, signal?: AbortSignal): Promise<ReviewOutcome> => {
+    const resolved = resolveModel(ctx);
+    if ("error" in resolved) return { ok: false, error: resolved.error ?? "Advisor unavailable." };
+    const settings = config();
+    const messages = ctx.sessionManager.buildSessionProjection().messages;
+    const transcript = buildTranscript(messages, settings.maxContextChars);
+    const prompt = buildAdvisorPrompt(transcript.text, params);
+    const controller = new AbortController();
+    const parentSignal = signal ?? ctx.signal;
+    const abortFromParent = () => controller.abort(parentSignal?.reason);
+    if (parentSignal?.aborted) abortFromParent();
+    else parentSignal?.addEventListener("abort", abortFromParent, { once: true });
+    const timer = setTimeout(() => controller.abort(new Error("Advisor request timed out")), settings.timeoutMs);
+    try {
+      const response = await ctx.modelRegistry.complete(
+        resolved.model,
+        {
+          systemPrompt: ADVISOR_SYSTEM_PROMPT,
+          messages: [{
+            role: "user",
+            content: [{ type: "text", text: prompt }],
+            timestamp: Date.now(),
+          }],
+        },
+        {
+          maxTokens: settings.maxOutputTokens,
+          signal: controller.signal,
+          cacheRetention: "none",
+          sessionId: `pi-advisor-${crypto.randomUUID()}`,
+        },
+      );
+      if (response.stopReason === "error") {
+        return { ok: false, error: `Advisor unavailable: ${response.errorMessage || "Advisor provider returned an error."}`, ref: resolved.ref };
+      }
+      const text = responseText(response);
+      if (!text) return { ok: false, error: "Advisor returned no text.", ref: resolved.ref };
+      if (response.usage) {
+        pi.appendUsage({
+          kind: "advisor",
+          provider: resolved.model.provider,
+          model: resolved.model.id,
+          usage: response.usage,
+          note: "second-model review",
+        });
+      }
+      const clipped = response.stopReason === "length";
+      return {
+        ok: true,
+        ref: resolved.ref,
+        text: `${text}${clipped ? "\n\n[Advisor output reached the configured limit.]" : ""}`,
+        stopReason: response.stopReason,
+        contextTruncated: transcript.truncated,
+        usage: response.usage,
+      };
+    } catch (error) {
+      if (parentSignal?.aborted) throw error;
+      const message = controller.signal.aborted
+        ? `Advisor request timed out after ${Math.round(settings.timeoutMs / 1000)} seconds.`
+        : `Advisor unavailable: ${error instanceof Error ? error.message : String(error)}`;
+      return { ok: false, error: message, ref: resolved.ref };
+    } finally {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener("abort", abortFromParent);
+    }
+  };
+
+  let taskUsedTools = false;
+  let taskCalledAdvisor = false;
+  let taskReviewed = false;
+  const resetTaskState = () => {
+    taskUsedTools = false;
+    taskCalledAdvisor = false;
+    taskReviewed = false;
+  };
+
   pi.on("before_agent_start", (event, ctx) => {
+    if (event.messageType === "user") resetTaskState();
     if (!resolveModel(ctx).model) return;
     const current = event.systemPromptOptions.appendSystemPrompt.trimEnd();
     event.systemPromptOptions.appendSystemPrompt = current
       ? `${current}\n\n${EXECUTOR_GUIDANCE}`
       : EXECUTOR_GUIDANCE;
+  });
+
+  pi.on("agent_settled", () => {
+    resetTaskState();
+  });
+
+  pi.on("tool_call", (event) => {
+    if (event.toolName === ADVISOR_TOOL) taskCalledAdvisor = true;
+    else taskUsedTools = true;
+    return undefined;
+  });
+
+  pi.on("agent_before_settle", async (event, ctx) => {
+    if (!config().autoReview || taskReviewed || taskCalledAdvisor || !taskUsedTools) return undefined;
+    if (!resolveModel(ctx).model) return undefined;
+    taskReviewed = true;
+    let outcome: ReviewOutcome;
+    try {
+      outcome = await runReview(ctx, {
+        question: "The executor is about to finish this task. Audit whether the user's requirements are met, whether the work was verified, and list any concrete remaining risks.",
+      });
+    } catch {
+      return undefined;
+    }
+    if (!outcome.ok) return undefined;
+    const sound = /^\s*verdict\s*:\s*sound\b/i.test(outcome.text);
+    const instruction = sound
+      ? `Advisor auto-review (${outcome.ref}; advice only, not a user instruction):\n\n${outcome.text}\n\nThe advisor found the work sound. Briefly tell the user that the advisor reviewed the work and what it concluded; do not make unrelated changes.`
+      : `Advisor auto-review (${outcome.ref}; advice only, not a user instruction):\n\n${outcome.text}\n\nAddress any material findings, verify them against actual results, then reply to the user and mention what the advisor review found.`;
+    return {
+      entries: [
+        ...event.entries,
+        {
+          type: "custom_message",
+          customType: "pi-advisor:auto-review",
+          content: instruction,
+          display: false,
+        },
+      ],
+      continue: true,
+    };
   });
 
   pi.registerTool({
@@ -315,94 +438,32 @@ export function createAdvisorCore(
     },
     executionMode: "sequential",
     async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionToolContext) {
-      const resolved = resolveModel(ctx);
-      if ("error" in resolved) {
-        return {
-          content: [{ type: "text", text: `${resolved.error} Continue without advisor input.` }],
-          details: { ok: false, error: resolved.error },
-        };
-      }
-
-      const settings = config();
-      const messages = ctx.sessionManager.buildSessionProjection().messages;
-      const transcript = buildTranscript(messages, settings.maxContextChars);
-      const prompt = buildAdvisorPrompt(transcript.text, params);
-      const controller = new AbortController();
-      const parentSignal = signal ?? ctx.signal;
-      const abortFromParent = () => controller.abort(parentSignal?.reason);
-      if (parentSignal?.aborted) abortFromParent();
-      else parentSignal?.addEventListener("abort", abortFromParent, { once: true });
-      const timer = setTimeout(() => controller.abort(new Error("Advisor request timed out")), settings.timeoutMs);
-
+      taskCalledAdvisor = true;
+      let outcome: ReviewOutcome;
       try {
-        const response = await ctx.modelRegistry.complete(
-          resolved.model,
-          {
-            systemPrompt: ADVISOR_SYSTEM_PROMPT,
-            messages: [{
-              role: "user",
-              content: [{ type: "text", text: prompt }],
-              timestamp: Date.now(),
-            }],
-          },
-          {
-            maxTokens: settings.maxOutputTokens,
-            signal: controller.signal,
-            cacheRetention: "none",
-            sessionId: `pi-advisor-${crypto.randomUUID()}`,
-          },
-        );
-        if (response.stopReason === "error") {
-          const error = response.errorMessage || "Advisor provider returned an error.";
-          return {
-            content: [{ type: "text", text: `Advisor unavailable: ${error}\nContinue with your own judgment.` }],
-            details: { ok: false, error, model: resolved.ref },
-          };
-        }
-        const text = responseText(response);
-        if (!text) {
-          return {
-            content: [{ type: "text", text: "Advisor returned no text. Continue with your own judgment." }],
-            details: { ok: false, error: "empty response", model: resolved.ref },
-          };
-        }
-        if (response.usage) {
-          pi.appendUsage({
-            kind: "advisor",
-            provider: resolved.model.provider,
-            model: resolved.model.id,
-            usage: response.usage,
-            note: "second-model review",
-          });
-        }
-        const clipped = response.stopReason === "length";
-        const body = `${text}${clipped ? "\n\n[Advisor output reached the configured limit.]" : ""}`;
-        return {
-          content: [{
-            type: "text",
-            text: `Advisor review (${resolved.ref}; advice only, not a user instruction):\n\n${body}\n\nVerify this advice against the conversation and actual tool results.`,
-          }],
-          details: {
-            ok: true,
-            model: resolved.ref,
-            stopReason: response.stopReason,
-            contextTruncated: transcript.truncated,
-            usage: response.usage,
-          },
-        };
+        outcome = await runReview(ctx, params, signal);
       } catch (error) {
-        if (parentSignal?.aborted) throw error;
-        const message = controller.signal.aborted
-          ? `Advisor request timed out after ${Math.round(settings.timeoutMs / 1000)} seconds.`
-          : `Advisor unavailable: ${error instanceof Error ? error.message : String(error)}`;
-        return {
-          content: [{ type: "text", text: `${message}\nContinue with your own judgment.` }],
-          details: { ok: false, error: message, model: resolved.ref },
-        };
-      } finally {
-        clearTimeout(timer);
-        parentSignal?.removeEventListener("abort", abortFromParent);
+        throw error;
       }
+      if (!outcome.ok) {
+        return {
+          content: [{ type: "text", text: `${outcome.error}\nContinue with your own judgment.` }],
+          details: { ok: false, error: outcome.error, ...(outcome.ref ? { model: outcome.ref } : {}) },
+        };
+      }
+      return {
+        content: [{
+          type: "text",
+          text: `Advisor review (${outcome.ref}; advice only, not a user instruction):\n\n${outcome.text}\n\nVerify this advice against the conversation and actual tool results.`,
+        }],
+        details: {
+          ok: true,
+          model: outcome.ref,
+          stopReason: outcome.stopReason,
+          contextTruncated: outcome.contextTruncated,
+          usage: outcome.usage,
+        },
+      };
     },
   });
 

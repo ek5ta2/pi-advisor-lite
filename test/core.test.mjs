@@ -110,6 +110,7 @@ test("config values are normalized", () => {
     maxContextChars: 8000,
     maxOutputTokens: 4000,
     timeoutMs: 30000,
+    autoReview: true,
   });
 });
 
@@ -162,4 +163,17 @@ test("the executor receives advisor guidance only when a model is ready", () => 
   runtime.handlers.get("before_agent_start")(event, runtime.ctx);
   assert.match(event.systemPromptOptions.appendSystemPrompt, /ask_advisor/);
   assert.match(event.systemPromptOptions.appendSystemPrompt, /before the first change/);
+});
+
+test("auto review runs once before settling after tool use", async () => {
+  const runtime = createRuntime();
+  runtime.handlers.get("tool_call")({ toolName: "read" }, runtime.ctx);
+  const event = { entries: [] };
+  const result = await runtime.handlers.get("agent_before_settle")(event, runtime.ctx);
+  assert.equal(result.continue, true);
+  assert.equal(result.entries.length, 1);
+  assert.equal(result.entries[0].type, "custom_message");
+  assert.match(result.entries[0].content, /Verdict: sound/);
+  const again = await runtime.handlers.get("agent_before_settle")(event, runtime.ctx);
+  assert.equal(again, undefined);
 });
