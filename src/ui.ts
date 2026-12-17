@@ -93,4 +93,7 @@ export function registerAdvisorUi(pi: ExtensionAPI, core: AdvisorCore): void {
 
   pi.on("session_start", (_event, ctx) => updateStatus(ctx, core));
   pi.on("session_tree", (_event, ctx) => updateStatus(ctx, core));
+  // pi-web may attach the UI stream after session_start, so refresh once a run is live.
+  pi.on("before_agent_start", (_event, ctx) => updateStatus(ctx, core));
+  pi.on("agent_end", (_event, ctx) => updateStatus(ctx, core));
 }
