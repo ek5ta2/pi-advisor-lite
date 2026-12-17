@@ -16,6 +16,7 @@ export const SELECTION_ENTRY = "pi-advisor:selection";
 
 const CONFIG_FILE = "pi-advisor.json";
 const OMITTED = "[Earlier conversation omitted for the advisor context.]";
+const REDUCED_NOTE = "[Some messages were shortened or dropped to fit the advisor context; treat missing details as unknown.]";
 const TRUNCATED = "\n...[middle omitted]...\n";
 const CONTEXT_INPUT_RATIO = 0.95;
 const CONTEXT_RESERVE_TOKENS = 16384;
@@ -239,25 +240,30 @@ export function windowMessages(messages: readonly SessionMessage[], limit: numbe
 export function buildTranscript(
   messages: readonly SessionMessage[],
   maxTokens: number,
-  options: { maxSegmentTokens?: number } = {},
+  options: { maxSegmentTokens?: number; droppedCount?: number } = {},
 ): {
   text: string;
   truncated: boolean;
 } {
+  let clipped = false;
   const segments = messages.map((message) => ({
     role: (message as { role?: string }).role,
     text: serializeMessage(message),
   })).filter((segment) => segment.text.trim())
-    .map((segment) => (
-      options.maxSegmentTokens && options.maxSegmentTokens > 0
-        ? { ...segment, text: clipTextToTokens(segment.text, options.maxSegmentTokens) }
-        : segment
-    ))
+    .map((segment) => {
+      if (!options.maxSegmentTokens || options.maxSegmentTokens <= 0) return segment;
+      const text = clipTextToTokens(segment.text, options.maxSegmentTokens);
+      if (text !== segment.text) clipped = true;
+      return { ...segment, text };
+    })
     .filter((segment) => segment.text.trim());
-  if (segments.length === 0) return { text: "", truncated: false };
+  const dropped = Math.max(0, Math.trunc(options.droppedCount ?? 0));
+  const preTruncated = clipped || dropped > 0;
+  const note = preTruncated ? `${REDUCED_NOTE}\n\n` : "";
+  if (segments.length === 0) return { text: note.trim(), truncated: preTruncated };
   const full = segments.map((segment) => segment.text).join("\n\n");
   const totalTokens = estimateTextTokens(full);
-  if (totalTokens <= maxTokens) return { text: full, truncated: false };
+  if (totalTokens <= maxTokens) return { text: `${note}${full}`, truncated: preTruncated };
 
   const firstUserIndex = segments.findIndex((segment) => segment.role === "user");
   let first = "";
@@ -288,12 +294,12 @@ export function buildTranscript(
   const recentText = recent.join("\n\n");
   if (first) {
     return {
-      text: recentText ? `${first}\n\n${OMITTED}\n\n${recentText}` : `${first}\n\n${OMITTED}`,
+      text: recentText ? `${note}${first}\n\n${OMITTED}\n\n${recentText}` : `${note}${first}\n\n${OMITTED}`,
       truncated: true,
     };
   }
   return {
-    text: recentText ? `${OMITTED}\n\n${recentText}` : `${OMITTED}`,
+    text: recentText ? `${note}${OMITTED}\n\n${recentText}` : `${note}${OMITTED}`,
     truncated: true,
   };
 }
@@ -397,17 +403,13 @@ export function createAdvisorCore(
     usage?: unknown;
   };
 
-  /** Advisor requests must never be rewritten by the tool-choice guard. */
-  let advisorCallsInFlight = 0;
-
   const runReview = async (ctx: ExtensionContext, params: AdvisorToolArgs, signal?: AbortSignal): Promise<ReviewOutcome> => {
     const resolved = resolveModel(ctx);
     if ("error" in resolved) return { ok: false, error: resolved.error ?? "Advisor unavailable." };
     const settings = config();
-    const messages = windowMessages(
-      ctx.sessionManager.buildSessionProjection().messages,
-      settings.contextMessages,
-    );
+    const allMessages = ctx.sessionManager.buildSessionProjection().messages;
+    const messages = windowMessages(allMessages, settings.contextMessages);
+    const droppedCount = allMessages.length - messages.length;
     const modelWindow = settings.contextWindow ?? resolved.model.contextWindow ?? 128000;
     const configuredOutput = resolved.model.maxTokens && resolved.model.maxTokens > 0
       ? resolved.model.maxTokens
@@ -421,7 +423,10 @@ export function createAdvisorCore(
     const systemTokens = estimateTextTokens(ADVISOR_SYSTEM_PROMPT);
     const promptOverhead = estimateTextTokens(buildAdvisorPrompt("", params));
     const transcriptBudget = Math.max(1024, inputLimit - systemTokens - promptOverhead);
-    const transcript = buildTranscript(messages, transcriptBudget, { maxSegmentTokens: settings.maxMessageTokens });
+    const transcript = buildTranscript(messages, transcriptBudget, {
+      maxSegmentTokens: settings.maxMessageTokens,
+      droppedCount,
+    });
     const prompt = buildAdvisorPrompt(transcript.text, params);
     const inputTokens = systemTokens + estimateTextTokens(prompt);
     const outputFloor = Math.min(configuredOutput, CONTEXT_RESERVE_TOKENS);
@@ -454,13 +459,14 @@ export function createAdvisorCore(
         complete: (model: unknown, context: unknown, options: unknown) => Promise<AdvisorResponse>;
       };
       let response: AdvisorResponse;
-      advisorCallsInFlight += 1;
+      const callState = stateFor(ctx);
+      callState.advisorCallsInFlight += 1;
       try {
         response = typeof registry.streamSimple === "function"
           ? await registry.streamSimple(resolved.model, requestContext, requestOptions).result()
           : await registry.complete(resolved.model, requestContext, requestOptions);
       } finally {
-        advisorCallsInFlight -= 1;
+        callState.advisorCallsInFlight -= 1;
       }
       if (response.stopReason === "error") {
         return { ok: false, error: `Advisor unavailable: ${response.errorMessage || "Advisor provider returned an error."}`, ref: resolved.ref };
@@ -511,6 +517,8 @@ export function createAdvisorCore(
     finalReviewed: boolean;
     nextDecisionStep: number;
     forcedTurns: number;
+    /** Advisor requests must never be rewritten by the tool-choice guard. */
+    advisorCallsInFlight: number;
   }
   const states = new Map<string, TaskState>();
   const stateKey = (ctx: ExtensionContext): string => {
@@ -525,7 +533,14 @@ export function createAdvisorCore(
     const key = stateKey(ctx);
     let state = states.get(key);
     if (!state) {
-      state = { hadTools: false, assistantSteps: 0, finalReviewed: false, nextDecisionStep: 0, forcedTurns: 0 };
+      state = {
+        hadTools: false,
+        assistantSteps: 0,
+        finalReviewed: false,
+        nextDecisionStep: 0,
+        forcedTurns: 0,
+        advisorCallsInFlight: 0,
+      };
       states.set(key, state);
     }
     return state;
@@ -537,6 +552,7 @@ export function createAdvisorCore(
     state.finalReviewed = false;
     state.nextDecisionStep = 0;
     state.forcedTurns = 0;
+    state.advisorCallsInFlight = 0;
   };
   const adviceText = (text: string): string => {
     const trimmed = text.trim();
@@ -616,8 +632,8 @@ export function createAdvisorCore(
   pi.on("before_provider_request", (event, ctx) => {
     const settings = config();
     if (!settings.enforceToolChoice || !settings.autoReview) return undefined;
-    if (advisorCallsInFlight > 0) return undefined;
     const state = stateFor(ctx);
+    if (state.advisorCallsInFlight > 0) return undefined;
     if (!state.hadTools || state.finalReviewed) return undefined;
     if (state.forcedTurns >= settings.maxForcedTurns) return undefined;
     if (!resolveModel(ctx).model) return undefined;

@@ -70,9 +70,10 @@ return await tools.ask_advisor({
 }
 ```
 
-- `reasoning`：顾问推理档位，可选 `off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`，默认 `low`；`off` 表示不传推理参数。档位越高审查越慢。
+- `reasoning`：顾问推理档位，可选 `off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`，默认 `low`。`off` 只是“不指定档位”，由 provider 决定；如果模型的 `thinkingLevelMap.off` 为 `null`（例如当前顾问模型），推理不会被真正关闭。实测同一任务下 `low` 与 `off` 的整体耗时没有明显差别（约 9–11.5 秒），要明显提速应换更快的顾问模型。
 - `contextMessages`：送给顾问的消息条数上限，保留首条用户消息 + 最近 N 条，默认 24，范围 4–1000。
 - `maxMessageTokens`：单条消息的 token 上限，超出按中间省略截断，默认 2000，范围 200–200000。
+- 发生窗口裁剪或单条截断时，转录开头会插入“部分消息被缩短或丢弃”的说明，并把 `contextTruncated` 标记为 true，避免顾问在信息缺失时给出过度确定的结论。
 - `enforceToolChoice`：默认开启；用过工具且未完成顾问审查时，强制下一次请求必须调用工具。
 - `maxForcedTurns`：单个任务最多强制多少轮工具调用，防止死循环，默认 20，范围 1–200。
 - `contextWindow`：可选的顾问上下文 token 窗口；留空或 `null` 时使用顾问模型的窗口。输入上限与 MiniMax Code 一致：取 95% 窗口、窗口减 16384、窗口减 min(模型输出上限, 16384) 再减 2048 三者最小值，再扣除系统提示词与提问。超限时保留首条用户消息和最近对话，中间标明省略。

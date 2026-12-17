@@ -159,9 +159,17 @@ test("advisor context is windowed and per-message clipped", () => {
   assert.equal(windowed.at(-1), messages.at(-1));
 
   const transcript = buildTranscript(messages, 100000, { maxSegmentTokens: 30 });
-  assert.equal(transcript.truncated, false);
+  assert.equal(transcript.truncated, true);
+  assert.match(transcript.text, /shortened or dropped/);
   assert.ok(transcript.text.length < messages.length * 400);
   assert.match(transcript.text, /original task/);
+
+  const dropped = buildTranscript(messages.slice(-4), 100000, { droppedCount: 7 });
+  assert.equal(dropped.truncated, true);
+  assert.match(dropped.text, /shortened or dropped/);
+
+  const untouched = buildTranscript(messages.slice(0, 1), 100000);
+  assert.equal(untouched.truncated, false);
 });
 
 test("advisor reasoning level is forwarded and can be disabled", async () => {
