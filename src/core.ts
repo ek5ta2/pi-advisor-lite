@@ -84,7 +84,7 @@ export function normalizeConfig(raw: unknown): AdvisorConfig {
   return {
     defaultAdvisor: defaultAdvisor === "" ? null : defaultAdvisor,
     maxContextChars: clampInteger(value.maxContextChars, 120000, 8000, 400000),
-    maxOutputTokens: clampInteger(value.maxOutputTokens, 1000, 256, 4000),
+    maxOutputTokens: clampInteger(value.maxOutputTokens, 3000, 256, 4000),
     timeoutMs: clampInteger(value.timeoutMs, 300000, 30000, 300000),
     autoReview: value.autoReview !== false,
   };

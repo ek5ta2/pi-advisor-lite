@@ -53,7 +53,7 @@ return await tools.ask_advisor({
 {
   "defaultAdvisor": "provider/family/model-name",
   "maxContextChars": 120000,
-  "maxOutputTokens": 1000,
+  "maxOutputTokens": 3000,
   "timeoutMs": 300000,
   "autoReview": true
 }
