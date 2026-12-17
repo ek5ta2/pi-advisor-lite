@@ -47,8 +47,14 @@ function createRuntime(input = {}) {
     name: "Model A",
   };
   const calls = [];
+  const uiEvents = [];
   const ctx = {
     model,
+    ui: {
+      setStatus(key, text) { uiEvents.push({ type: "status", key, text }); },
+      setWorkingMessage(message) { uiEvents.push({ type: "working", message }); },
+      notify(message, level) { uiEvents.push({ type: "notify", message, level }); },
+    },
     signal: undefined,
     sessionManager: {
       getBranch: () => input.branch ?? [{
@@ -79,7 +85,7 @@ function createRuntime(input = {}) {
     },
   };
   const core = createAdvisorCore(pi, memoryStore());
-  return { pi, core, ctx, tool, handlers, appended, calls };
+  return { pi, core, ctx, tool, handlers, appended, calls, uiEvents };
 }
 
 test("model references keep slashes in model ids", () => {
@@ -159,14 +165,16 @@ test("advisor failures are fail-open", async () => {
   assert.equal(result.details.ok, false);
 });
 
-test("no advisor guidance is injected at task start", () => {
+test("task start requires a final advisor review before the final answer", () => {
   const runtime = createRuntime();
   const event = { messageType: "user", systemPromptOptions: { appendSystemPrompt: "Base prompt" } };
   runtime.handlers.get("before_agent_start")(event, runtime.ctx);
-  assert.equal(event.systemPromptOptions.appendSystemPrompt, "Base prompt");
+  assert.match(event.systemPromptOptions.appendSystemPrompt, /Advisor final review/);
+  assert.match(event.systemPromptOptions.appendSystemPrompt, /before writing your final answer/);
+  assert.match(event.systemPromptOptions.appendSystemPrompt, /mandatory/);
 });
 
-test("final fallback review runs once after any tool work", async () => {
+test("final fallback review runs once after any tool work and broadcasts progress", async () => {
   const runtime = createRuntime();
   runtime.handlers.get("tool_call")({ toolName: "read" }, runtime.ctx);
   const event = { entries: [] };
@@ -175,17 +183,43 @@ test("final fallback review runs once after any tool work", async () => {
   assert.equal(result.entries.length, 1);
   assert.equal(result.entries[0].type, "custom_message");
   assert.match(result.entries[0].content, /Verdict: sound/);
+  assert.ok(runtime.uiEvents.some((entry) => entry.type === "notify" && /顾问审查中/.test(entry.message)));
+  assert.ok(runtime.uiEvents.some((entry) => entry.type === "status" && /顾问审查中/.test(entry.text ?? "")));
+  assert.ok(runtime.uiEvents.some((entry) => entry.type === "status" && entry.text === undefined));
   const again = await runtime.handlers.get("agent_before_settle")(event, runtime.ctx);
   assert.equal(again, undefined);
 });
 
-test("final fallback still runs after a manual advisor call", async () => {
+test("ask_advisor as the last action is the final review and skips a duplicate settle review", async () => {
   const runtime = createRuntime();
-  runtime.handlers.get("tool_call")({ toolName: ADVISOR_TOOL }, runtime.ctx);
   runtime.handlers.get("tool_call")({ toolName: "read" }, runtime.ctx);
-  const result = await runtime.handlers.get("agent_before_settle")({ entries: [] }, runtime.ctx);
-  assert.equal(result.continue, true);
-  assert.match(result.entries[0].content, /Verdict: sound/);
+  const updates = [];
+  const result = await runtime.tool.execute(
+    "call-1",
+    { question: "Final check", draft: "Planned final answer" },
+    undefined,
+    (update) => updates.push(update),
+    runtime.ctx,
+  );
+  assert.equal(result.details.ok, true);
+  assert.ok(updates.length >= 1);
+  assert.match(updates[0].content[0].text, /顾问审查中/);
+  assert.ok(runtime.uiEvents.some((entry) => entry.type === "status" && /顾问审查中/.test(entry.text ?? "")));
+  assert.ok(runtime.uiEvents.some((entry) => entry.type === "status" && entry.text === undefined));
+  const settle = await runtime.handlers.get("agent_before_settle")({ entries: [] }, runtime.ctx);
+  assert.equal(settle, undefined);
+  assert.equal(runtime.calls.length, 1);
+});
+
+test("tool work after an advisor call still gets a final fallback review", async () => {
+  const runtime = createRuntime();
+  runtime.handlers.get("tool_call")({ toolName: "read" }, runtime.ctx);
+  await runtime.tool.execute("call-1", { draft: "mid-work" }, undefined, undefined, runtime.ctx);
+  runtime.handlers.get("tool_call")({ toolName: "read" }, runtime.ctx);
+  const settle = await runtime.handlers.get("agent_before_settle")({ entries: [] }, runtime.ctx);
+  assert.equal(settle.continue, true);
+  assert.match(settle.entries[0].content, /Verdict: sound/);
+  assert.equal(runtime.calls.length, 2);
 });
 
 test("decision reminder starts only after 10 assistant steps", () => {

@@ -34,6 +34,12 @@ Review the work against the user's actual request:
 
 Aim for 300 words or fewer. Do not demand unrelated process, branches, commits, or scope. If the work is sound, start with "Verdict: sound" and keep the rest brief.`;
 
+const FINAL_REVIEW_GUIDANCE = `## Advisor final review
+If you used any tool during this task, you MUST call ask_advisor once immediately before writing your final answer to the user. Put your planned final answer and what changed/verified in draft, and ask it to review whether the user's request is fully met. This final review is mandatory, not optional; do not skip it. When it returns, verify material findings and fix any real issue (if you change files or run tools after a review, call ask_advisor again before your final answer).
+Do not use ask_advisor for mid-work reviews before the runtime prompts you (after 10 assistant steps); the runtime displays review progress.`;
+
+const PROGRESS_STATUS_KEY = "pi-advisor:progress";
+
 export interface AdvisorConfig {
   defaultAdvisor: string | null;
   contextWindow: number | null;
@@ -470,8 +476,49 @@ export function createAdvisorCore(
       : trimmed;
   };
 
+  const beginProgress = (ctx: ExtensionContext, notify = false) => {
+    const ui = (ctx as unknown as {
+      ui?: {
+        setStatus?: (key: string, text: string | undefined) => void;
+        setWorkingMessage?: (message?: string) => void;
+        notify?: (message: string, type?: "info" | "warning" | "error") => void;
+      };
+    }).ui;
+    const label = shortModelName(ctx, selectedRef(ctx));
+    const startedAt = Date.now();
+    const setText = (elapsedMs: number): string => {
+      const seconds = Math.max(0, Math.round(elapsedMs / 1000));
+      const text = `顾问审查中（${label}，已等待 ${seconds}s）…`;
+      try { ui?.setStatus?.(PROGRESS_STATUS_KEY, text); } catch { }
+      try { ui?.setWorkingMessage?.(text); } catch { }
+      return text;
+    };
+    const text = setText(0);
+    if (notify) {
+      try { ui?.notify?.(text, "info"); } catch { }
+    }
+    const timer = setInterval(() => setText(Date.now() - startedAt), 5000);
+    return {
+      label,
+      text,
+      stop() {
+        clearInterval(timer);
+        try { ui?.setStatus?.(PROGRESS_STATUS_KEY, undefined); } catch { }
+        try { ui?.setWorkingMessage?.(undefined); } catch { }
+      },
+    };
+  };
+
   pi.on("before_agent_start", (event, ctx) => {
     if (event.messageType === "user") resetTaskState(ctx);
+    const settings = config();
+    if (!settings.autoReview || !resolveModel(ctx).model) return;
+    const current = event.systemPromptOptions.appendSystemPrompt;
+    if (current.includes("## Advisor final review")) return;
+    const trimmed = current.trimEnd();
+    event.systemPromptOptions.appendSystemPrompt = trimmed
+      ? `${trimmed}\n\n${FINAL_REVIEW_GUIDANCE}`
+      : FINAL_REVIEW_GUIDANCE;
   });
 
   pi.on("agent_settled", (_event, ctx) => {
@@ -480,7 +527,10 @@ export function createAdvisorCore(
 
   pi.on("tool_call", (event, ctx) => {
     const state = stateFor(ctx);
-    if (event.toolName !== ADVISOR_TOOL) state.hadTools = true;
+    if (event.toolName !== ADVISOR_TOOL) {
+      state.hadTools = true;
+      state.finalReviewed = false;
+    }
     return undefined;
   });
 
@@ -501,7 +551,7 @@ export function createAdvisorCore(
         {
           type: "custom_message",
           customType: "pi-advisor:decision-reminder",
-          content: `You have completed ${state.assistantSteps} assistant steps. This is optional: call ask_advisor if you think a review would catch material errors or missing requirements, or continue without it. A final review runs before the task ends regardless.`,
+          content: `You have completed ${state.assistantSteps} assistant steps. Optional mid-work review: call ask_advisor if you think it would catch material errors or missing requirements, or continue without it. If you used tools, remember the mandatory final ask_advisor review before your final answer.`,
           display: false,
         },
       ],
@@ -513,6 +563,7 @@ export function createAdvisorCore(
     if (!config().autoReview || state.finalReviewed || !state.hadTools) return undefined;
     if (!resolveModel(ctx).model) return undefined;
     state.finalReviewed = true;
+    const progress = beginProgress(ctx, true);
     let outcome: ReviewOutcome;
     try {
       outcome = await runReview(ctx, {
@@ -520,6 +571,8 @@ export function createAdvisorCore(
       });
     } catch {
       return undefined;
+    } finally {
+      progress.stop();
     }
     if (!outcome.ok) return undefined;
     const sound = /^\s*verdict\s*:\s*sound\b/i.test(outcome.text);
@@ -543,8 +596,8 @@ export function createAdvisorCore(
   pi.registerTool({
     name: ADVISOR_TOOL,
     label: "Advisor review",
-    description: "Ask the configured second model to audit the current conversation without tools or file access.",
-    promptSnippet: "Consult the configured advisor model for an independent review",
+    description: "Ask the configured second model to audit the current conversation without tools or file access. After any tool use, call this once immediately before writing your final answer.",
+    promptSnippet: "Consult the configured advisor model; call once as mandatory final review before the final answer after using tools",
     parameters: Type.Object({
       question: Type.Optional(Type.String({
         description: "A focused question for the advisor.",
@@ -559,11 +612,30 @@ export function createAdvisorCore(
     },
     executionMode: "sequential",
     async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionToolContext) {
+      const state = stateFor(ctx);
+      const progress = beginProgress(ctx);
+      const startedAt = Date.now();
+      const emitProgress = (elapsedMs: number) => {
+        const seconds = Math.max(0, Math.round(elapsedMs / 1000));
+        try {
+          _onUpdate?.({
+            content: [{ type: "text", text: `顾问审查中（${progress.label}，已等待 ${seconds}s）…` }],
+            details: { progress: true, elapsedMs },
+          });
+        } catch {
+        }
+      };
+      emitProgress(0);
+      const progressTimer = setInterval(() => emitProgress(Date.now() - startedAt), 5000);
       let outcome: ReviewOutcome;
       try {
         outcome = await runReview(ctx, params, signal);
       } catch (error) {
         throw error;
+      } finally {
+        clearInterval(progressTimer);
+        progress.stop();
+        state.finalReviewed = true;
       }
       if (!outcome.ok) {
         return {
