@@ -440,15 +440,36 @@ export function createAdvisorCore(
     }
   };
 
-  let taskHadTools = false;
-  let taskCalledAdvisor = false;
-  let assistantSteps = 0;
-  let finalReviewed = false;
-  const resetTaskState = () => {
-    taskHadTools = false;
-    taskCalledAdvisor = false;
-    assistantSteps = 0;
-    finalReviewed = false;
+  interface TaskState {
+    hadTools: boolean;
+    calledAdvisor: boolean;
+    assistantSteps: number;
+    finalReviewed: boolean;
+  }
+  const states = new Map<string, TaskState>();
+  const stateKey = (ctx: ExtensionContext): string => {
+    try {
+      const id = (ctx.sessionManager as unknown as { getSessionId?: () => string | undefined }).getSessionId?.();
+      if (typeof id === "string" && id.trim()) return id.trim();
+    } catch {
+    }
+    return "default";
+  };
+  const stateFor = (ctx: ExtensionContext): TaskState => {
+    const key = stateKey(ctx);
+    let state = states.get(key);
+    if (!state) {
+      state = { hadTools: false, calledAdvisor: false, assistantSteps: 0, finalReviewed: false };
+      states.set(key, state);
+    }
+    return state;
+  };
+  const resetTaskState = (ctx: ExtensionContext) => {
+    const state = stateFor(ctx);
+    state.hadTools = false;
+    state.calledAdvisor = false;
+    state.assistantSteps = 0;
+    state.finalReviewed = false;
   };
   const adviceText = (text: string): string => {
     const trimmed = text.trim();
@@ -458,7 +479,7 @@ export function createAdvisorCore(
   };
 
   pi.on("before_agent_start", (event, ctx) => {
-    if (event.messageType === "user") resetTaskState();
+    if (event.messageType === "user") resetTaskState(ctx);
     if (!resolveModel(ctx).model) return;
     const current = event.systemPromptOptions.appendSystemPrompt.trimEnd();
     event.systemPromptOptions.appendSystemPrompt = current
@@ -466,29 +487,31 @@ export function createAdvisorCore(
       : EXECUTOR_GUIDANCE;
   });
 
-  pi.on("agent_settled", () => {
-    resetTaskState();
+  pi.on("agent_settled", (_event, ctx) => {
+    states.delete(stateKey(ctx));
   });
 
-  pi.on("tool_call", (event) => {
+  pi.on("tool_call", (event, ctx) => {
+    const state = stateFor(ctx);
     if (event.toolName === ADVISOR_TOOL) {
-      taskCalledAdvisor = true;
-      assistantSteps = 0;
+      state.calledAdvisor = true;
+      state.assistantSteps = 0;
       return undefined;
     }
-    taskHadTools = true;
+    state.hadTools = true;
     return undefined;
   });
 
   // Proactive review every N assistant steps, like MiniMax Code's proactive mode.
   pi.on("turn_end", async (event, ctx) => {
-    assistantSteps += 1;
+    const state = stateFor(ctx);
+    state.assistantSteps += 1;
     const settings = config();
-    if (!settings.autoReview || taskCalledAdvisor) return undefined;
-    if (assistantSteps < settings.reviewEverySteps) return undefined;
+    if (!settings.autoReview || state.calledAdvisor) return undefined;
+    if (state.assistantSteps < settings.reviewEverySteps) return undefined;
     if (!event.toolResults?.length) return undefined;
     if (!resolveModel(ctx).model) return undefined;
-    assistantSteps = 0;
+    state.assistantSteps = 0;
     let outcome: ReviewOutcome;
     try {
       outcome = await runReview(ctx, {
@@ -514,9 +537,10 @@ export function createAdvisorCore(
   });
 
   pi.on("agent_before_settle", async (event, ctx) => {
-    if (!config().autoReview || finalReviewed || taskCalledAdvisor || !taskHadTools) return undefined;
+    const state = stateFor(ctx);
+    if (!config().autoReview || state.finalReviewed || !state.hadTools) return undefined;
     if (!resolveModel(ctx).model) return undefined;
-    finalReviewed = true;
+    state.finalReviewed = true;
     let outcome: ReviewOutcome;
     try {
       outcome = await runReview(ctx, {
@@ -563,7 +587,7 @@ export function createAdvisorCore(
     },
     executionMode: "sequential",
     async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionToolContext) {
-      taskCalledAdvisor = true;
+      stateFor(ctx).calledAdvisor = true;
       let outcome: ReviewOutcome;
       try {
         outcome = await runReview(ctx, params, signal);

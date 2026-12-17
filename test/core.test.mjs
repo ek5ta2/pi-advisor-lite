@@ -180,6 +180,15 @@ test("final fallback review runs once after any tool work", async () => {
   assert.equal(again, undefined);
 });
 
+test("final fallback still runs after a manual advisor call", async () => {
+  const runtime = createRuntime();
+  runtime.handlers.get("tool_call")({ toolName: ADVISOR_TOOL }, runtime.ctx);
+  runtime.handlers.get("tool_call")({ toolName: "read" }, runtime.ctx);
+  const result = await runtime.handlers.get("agent_before_settle")({ entries: [] }, runtime.ctx);
+  assert.equal(result.continue, true);
+  assert.match(result.entries[0].content, /Verdict: sound/);
+});
+
 test("proactive review runs every 10 assistant steps", async () => {
   const runtime = createRuntime();
   runtime.handlers.get("tool_call")({ toolName: "read" }, runtime.ctx);
