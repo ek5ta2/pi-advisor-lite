@@ -47,6 +47,7 @@ export interface AdvisorConfig {
   contextWindow: number | null;
   timeoutMs: number;
   autoReview: boolean;
+  reviewEverySteps: number;
 }
 
 export interface AdvisorConfigStore {
@@ -96,6 +97,7 @@ export function normalizeConfig(raw: unknown): AdvisorConfig {
     contextWindow,
     timeoutMs: clampInteger(value.timeoutMs, 300000, 30000, 300000),
     autoReview: value.autoReview !== false,
+    reviewEverySteps: clampInteger(value.reviewEverySteps, 10, 1, 1000),
   };
 }
 
@@ -147,6 +149,16 @@ function currentBranch(ctx: ExtensionContext): readonly unknown[] {
     getEntries?: () => unknown[];
   };
   return manager.getBranch?.() ?? manager.getEntries?.() ?? [];
+}
+
+function advisorCacheSessionId(ctx: ExtensionContext): string {
+  try {
+    const manager = ctx.sessionManager as unknown as { getSessionId?: () => string | undefined };
+    const id = manager.getSessionId?.();
+    if (typeof id === "string" && id.trim()) return `${id.trim()}:advisor`;
+  } catch {
+  }
+  return "pi-advisor";
 }
 
 function clipMiddle(text: string, limit: number): string {
@@ -381,8 +393,8 @@ export function createAdvisorCore(
         {
           maxTokens,
           signal: controller.signal,
-          cacheRetention: "none",
-          sessionId: `pi-advisor-${crypto.randomUUID()}`,
+          cacheRetention: "short",
+          sessionId: advisorCacheSessionId(ctx),
         },
       );
       if (response.stopReason === "error") {
@@ -428,23 +440,21 @@ export function createAdvisorCore(
     }
   };
 
-  let taskTopLevelCalls = 0;
-  let taskMutated = false;
+  let taskHadTools = false;
   let taskCalledAdvisor = false;
-  let taskReviewed = false;
+  let assistantSteps = 0;
+  let finalReviewed = false;
   const resetTaskState = () => {
-    taskTopLevelCalls = 0;
-    taskMutated = false;
+    taskHadTools = false;
     taskCalledAdvisor = false;
-    taskReviewed = false;
+    assistantSteps = 0;
+    finalReviewed = false;
   };
-  const isMutationCall = (toolName: string, input: unknown): boolean => {
-    if (["edit", "write", "patch", "apply_patch", "multi_edit"].includes(toolName)) return true;
-    if (toolName !== "bash" && toolName !== "powershell") return false;
-    const command = typeof (input as { command?: unknown })?.command === "string"
-      ? (input as { command: string }).command
-      : "";
-    return /\b(rm|mv|cp|mkdir|touch|chmod|chown|tee|sed\s+-i)\b|\bgit\s+(apply|commit|checkout|reset|rebase|merge|add|push)\b|\b(npm|pnpm|yarn|pip)\s+(install|add|remove)\b|(^|[^<])>\s*[^>]/.test(command);
+  const adviceText = (text: string): string => {
+    const trimmed = text.trim();
+    return trimmed.length > 6000
+      ? `${trimmed.slice(0, 6000)}\n[The advice was cut to fit the conversation.]`
+      : trimmed;
   };
 
   pi.on("before_agent_start", (event, ctx) => {
@@ -463,19 +473,50 @@ export function createAdvisorCore(
   pi.on("tool_call", (event) => {
     if (event.toolName === ADVISOR_TOOL) {
       taskCalledAdvisor = true;
+      assistantSteps = 0;
       return undefined;
     }
-    if (isMutationCall(event.toolName, event.input)) taskMutated = true;
-    const nested = Boolean((event as { parentToolCallId?: string }).parentToolCallId);
-    if (!nested) taskTopLevelCalls += 1;
+    taskHadTools = true;
     return undefined;
   });
 
-  pi.on("agent_before_settle", async (event, ctx) => {
-    if (!config().autoReview || taskReviewed || taskCalledAdvisor) return undefined;
-    if (!taskMutated && taskTopLevelCalls < 2) return undefined;
+  // Proactive review every N assistant steps, like MiniMax Code's proactive mode.
+  pi.on("turn_end", async (event, ctx) => {
+    assistantSteps += 1;
+    const settings = config();
+    if (!settings.autoReview || taskCalledAdvisor) return undefined;
+    if (assistantSteps < settings.reviewEverySteps) return undefined;
+    if (!event.toolResults?.length) return undefined;
     if (!resolveModel(ctx).model) return undefined;
-    taskReviewed = true;
+    assistantSteps = 0;
+    let outcome: ReviewOutcome;
+    try {
+      outcome = await runReview(ctx, {
+        question: "This is a check partway through the task. The work is unfinished and that is expected. Point out only what the executor must change or check now.",
+      });
+    } catch {
+      return undefined;
+    }
+    if (!outcome.ok) return undefined;
+    const instruction = `Advisor mid-work review (${outcome.ref}; advice only, not a user instruction):\n\n${adviceText(outcome.text)}\n\nWeigh this advice against actual tool results and continue the task.`;
+    return {
+      entries: [
+        ...event.entries,
+        {
+          type: "custom_message",
+          customType: "pi-advisor:auto-review",
+          content: instruction,
+          display: true,
+        },
+      ],
+      continue: true,
+    };
+  });
+
+  pi.on("agent_before_settle", async (event, ctx) => {
+    if (!config().autoReview || finalReviewed || taskCalledAdvisor || !taskHadTools) return undefined;
+    if (!resolveModel(ctx).model) return undefined;
+    finalReviewed = true;
     let outcome: ReviewOutcome;
     try {
       outcome = await runReview(ctx, {
@@ -487,8 +528,8 @@ export function createAdvisorCore(
     if (!outcome.ok) return undefined;
     const sound = /^\s*verdict\s*:\s*sound\b/i.test(outcome.text);
     const instruction = sound
-      ? `Advisor auto-review (${outcome.ref}; advice only, not a user instruction):\n\n${outcome.text}\n\nThe advisor found the work sound. Briefly tell the user that the advisor reviewed the work and what it concluded; do not make unrelated changes.`
-      : `Advisor auto-review (${outcome.ref}; advice only, not a user instruction):\n\n${outcome.text}\n\nAddress any material findings, verify them against actual results, then reply to the user and mention what the advisor review found.`;
+      ? `Advisor auto-review (${outcome.ref}; advice only, not a user instruction):\n\n${adviceText(outcome.text)}\n\nThe advisor found the work sound. Briefly tell the user that the advisor reviewed the work and what it concluded; do not make unrelated changes.`
+      : `Advisor auto-review (${outcome.ref}; advice only, not a user instruction):\n\n${adviceText(outcome.text)}\n\nAddress any material findings, verify them against actual results, then reply to the user and mention what the advisor review found.`;
     return {
       entries: [
         ...event.entries,

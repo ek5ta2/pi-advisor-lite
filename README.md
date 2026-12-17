@@ -6,7 +6,8 @@
 
 - 顾问只读取当前会话，不带工具，不能修改文件或执行命令。
 - 顾问建议作为工具结果返回主模型，由主模型决定是否采纳。
-- 主模型在动手前、卡住时、换方向前和准备完成时收到咨询指引；任务有写入或多个工具调用且未手动咨询时，结束前自动审查一次。
+- 主模型在动手前、卡住时、换方向前和准备完成时收到咨询指引，可自行决定调用 `ask_advisor`。
+- 未主动咨询时：每累计 10 个 assistant 步骤做一次过程审查，任务结束前再兜底审查一次；若主模型已主动咨询则跳过自动审查。
 - 支持 codemode；启用后通过 `tools.ask_advisor` 调用。
 - Pi Web 输入区下方显示可点击的“顾问 · 模型名”按钮。
 - 点击按钮或执行 `/advisor-model` 可打开模型选择器。
@@ -54,13 +55,16 @@ return await tools.ask_advisor({
   "defaultAdvisor": "provider/family/model-name",
   "contextWindow": null,
   "timeoutMs": 300000,
-  "autoReview": true
+  "autoReview": true,
+  "reviewEverySteps": 10
 }
 ```
 
 - `contextWindow`：可选的顾问上下文 token 窗口；留空或 `null` 时使用顾问模型的窗口。输入上限与 MiniMax Code 一致：取 95% 窗口、窗口减 16384、窗口减 min(模型输出上限, 16384) 再减 2048 三者最小值，再扣除系统提示词与提问。超限时保留首条用户消息和最近对话，中间标明省略。
 - `timeoutMs`：单次顾问请求超时，最长 300000 毫秒。
-- `autoReview`：默认开启；任务有写入或多个工具调用且主模型未主动咨询时，结束前审查一次。设为 `false` 后只保留主模型主动调用 `ask_advisor`。
+- `autoReview`：默认开启；每 `reviewEverySteps` 个 assistant 步骤做一次过程审查，结束前再兜底审查一次；主模型已主动调用 `ask_advisor` 时跳过。设为 `false` 后只保留主模型主动调用。
+- `reviewEverySteps`：过程审查间隔，默认 10，范围 1–1000 个 assistant 步骤。
+- 顾问请求复用会话级缓存前缀（固定 `<sessionId>:advisor` 路由和 short 缓存保留），多次审查可命中提示缓存。
 - 顾问输出不设固定上限：按剩余窗口动态计算 `min(模型输出上限, max(min(模型输出上限, 16384), 窗口 − 输入估算 − 2048))`；达到上限时返回已写出的建议并注明可能截断。
 
 ## 结构

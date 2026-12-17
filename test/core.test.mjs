@@ -109,6 +109,7 @@ test("config values are normalized", () => {
     contextWindow: 200000,
     timeoutMs: 30000,
     autoReview: true,
+    reviewEverySteps: 10,
   });
 });
 
@@ -166,16 +167,9 @@ test("the executor receives advisor guidance only when a model is ready", () => 
   assert.match(event.systemPromptOptions.appendSystemPrompt, /before the first change/i);
 });
 
-test("auto review skips a single read-only tool call", async () => {
+test("final fallback review runs once after any tool work", async () => {
   const runtime = createRuntime();
   runtime.handlers.get("tool_call")({ toolName: "read" }, runtime.ctx);
-  const result = await runtime.handlers.get("agent_before_settle")({ entries: [] }, runtime.ctx);
-  assert.equal(result, undefined);
-});
-
-test("auto review runs once before settling after mutating work", async () => {
-  const runtime = createRuntime();
-  runtime.handlers.get("tool_call")({ toolName: "edit", input: { path: "a.ts" } }, runtime.ctx);
   const event = { entries: [] };
   const result = await runtime.handlers.get("agent_before_settle")(event, runtime.ctx);
   assert.equal(result.continue, true);
@@ -184,4 +178,18 @@ test("auto review runs once before settling after mutating work", async () => {
   assert.match(result.entries[0].content, /Verdict: sound/);
   const again = await runtime.handlers.get("agent_before_settle")(event, runtime.ctx);
   assert.equal(again, undefined);
+});
+
+test("proactive review runs every 10 assistant steps", async () => {
+  const runtime = createRuntime();
+  runtime.handlers.get("tool_call")({ toolName: "read" }, runtime.ctx);
+  const event = { entries: [], toolResults: [{ id: "r1" }] };
+  for (let step = 1; step < 10; step += 1) {
+    assert.equal(await runtime.handlers.get("turn_end")(event, runtime.ctx), undefined);
+  }
+  const result = await runtime.handlers.get("turn_end")(event, runtime.ctx);
+  assert.equal(result.continue, true);
+  assert.equal(result.entries.length, 1);
+  assert.equal(result.entries[0].type, "custom_message");
+  assert.match(result.entries[0].content, /Verdict: sound/);
 });
