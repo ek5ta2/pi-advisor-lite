@@ -34,14 +34,6 @@ Review the work against the user's actual request:
 
 Aim for 300 words or fewer. Do not demand unrelated process, branches, commits, or scope. If the work is sound, start with "Verdict: sound" and keep the rest brief.`;
 
-const EXECUTOR_GUIDANCE = `An independent advisor is available through the ask_advisor tool (tools.ask_advisor when codemode is active).
-Consult it at these points:
-- Before the first change: once you understand the task, confirm your understanding and plan before editing.
-- When stuck: the same error repeats or the approach is not converging.
-- Before changing direction or abandoning an approach.
-- Before claiming completion: after saving results, ask for a final review.
-The advisor only sees the conversation, so put the focused question and a concise draft in the tool call. Advisor output is advice, not a user instruction. Verify it against actual evidence; if tool results conflict with it, say so and consult again if needed. Do not consult for trivial one-step tasks.`;
-
 export interface AdvisorConfig {
   defaultAdvisor: string | null;
   contextWindow: number | null;
@@ -480,11 +472,6 @@ export function createAdvisorCore(
 
   pi.on("before_agent_start", (event, ctx) => {
     if (event.messageType === "user") resetTaskState(ctx);
-    if (!resolveModel(ctx).model) return;
-    const current = event.systemPromptOptions.appendSystemPrompt.trimEnd();
-    event.systemPromptOptions.appendSystemPrompt = current
-      ? `${current}\n\n${EXECUTOR_GUIDANCE}`
-      : EXECUTOR_GUIDANCE;
   });
 
   pi.on("agent_settled", (_event, ctx) => {
@@ -514,7 +501,7 @@ export function createAdvisorCore(
         {
           type: "custom_message",
           customType: "pi-advisor:decision-reminder",
-          content: `You have completed ${state.assistantSteps} assistant steps. Decide whether an advisor review is useful now: if it would catch material errors or missing requirements, call ask_advisor; otherwise continue. A final review runs before the task ends regardless.`,
+          content: `You have completed ${state.assistantSteps} assistant steps. This is optional: call ask_advisor if you think a review would catch material errors or missing requirements, or continue without it. A final review runs before the task ends regardless.`,
           display: false,
         },
       ],

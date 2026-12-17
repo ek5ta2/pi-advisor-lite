@@ -159,12 +159,11 @@ test("advisor failures are fail-open", async () => {
   assert.equal(result.details.ok, false);
 });
 
-test("the executor receives advisor guidance only when a model is ready", () => {
+test("no advisor guidance is injected at task start", () => {
   const runtime = createRuntime();
-  const event = { systemPromptOptions: { appendSystemPrompt: "Base prompt" } };
+  const event = { messageType: "user", systemPromptOptions: { appendSystemPrompt: "Base prompt" } };
   runtime.handlers.get("before_agent_start")(event, runtime.ctx);
-  assert.match(event.systemPromptOptions.appendSystemPrompt, /ask_advisor/);
-  assert.match(event.systemPromptOptions.appendSystemPrompt, /before the first change/i);
+  assert.equal(event.systemPromptOptions.appendSystemPrompt, "Base prompt");
 });
 
 test("final fallback review runs once after any tool work", async () => {
@@ -200,6 +199,7 @@ test("decision reminder starts only after 10 assistant steps", () => {
   assert.equal(result.entries.length, 1);
   assert.equal(result.entries[0].type, "custom_message");
   assert.equal(result.entries[0].customType, "pi-advisor:decision-reminder");
+  assert.match(result.entries[0].content, /optional/i);
   assert.match(result.entries[0].content, /call ask_advisor/);
   assert.equal(runtime.calls.length, 0);
 });
