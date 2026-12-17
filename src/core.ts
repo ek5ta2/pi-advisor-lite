@@ -40,12 +40,26 @@ Do not use ask_advisor for mid-work reviews before the runtime prompts you (afte
 
 const PROGRESS_STATUS_KEY = "pi-advisor:progress";
 
+export type AdvisorReasoning = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+const REASONING_LEVELS: readonly string[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
 export interface AdvisorConfig {
   defaultAdvisor: string | null;
   contextWindow: number | null;
   timeoutMs: number;
   autoReview: boolean;
   reviewEverySteps: number;
+  /** Thinking level for the advisor call; "off" disables advisor reasoning. */
+  reasoning: AdvisorReasoning;
+  /** Keep the first user message plus this many recent messages for the advisor. */
+  contextMessages: number;
+  /** Per-message token cap for the advisor transcript. */
+  maxMessageTokens: number;
+  /** Force a tool call while tools were used and no advisor review succeeded yet. */
+  enforceToolChoice: boolean;
+  /** Safety cap on forced tool-call turns per task. */
+  maxForcedTurns: number;
 }
 
 export interface AdvisorConfigStore {
@@ -90,12 +104,20 @@ export function normalizeConfig(raw: unknown): AdvisorConfig {
   const contextWindow = typeof value.contextWindow === "number" && Number.isFinite(value.contextWindow) && value.contextWindow > 0
     ? Math.trunc(value.contextWindow)
     : null;
+  const reasoning = typeof value.reasoning === "string" && REASONING_LEVELS.includes(value.reasoning)
+    ? value.reasoning as AdvisorReasoning
+    : "low";
   return {
     defaultAdvisor: defaultAdvisor === "" ? null : defaultAdvisor,
     contextWindow,
     timeoutMs: clampInteger(value.timeoutMs, 300000, 30000, 300000),
     autoReview: value.autoReview !== false,
     reviewEverySteps: clampInteger(value.reviewEverySteps, 10, 1, 1000),
+    reasoning,
+    contextMessages: clampInteger(value.contextMessages, 24, 4, 1000),
+    maxMessageTokens: clampInteger(value.maxMessageTokens, 2000, 200, 200000),
+    enforceToolChoice: value.enforceToolChoice !== false,
+    maxForcedTurns: clampInteger(value.maxForcedTurns, 20, 1, 200),
   };
 }
 
@@ -203,14 +225,35 @@ function serializeMessage(message: SessionMessage): string {
   }
 }
 
-export function buildTranscript(messages: readonly SessionMessage[], maxTokens: number): {
+/** Keep the first user message plus the most recent `limit` messages. */
+export function windowMessages(messages: readonly SessionMessage[], limit: number): SessionMessage[] {
+  if (!Number.isFinite(limit) || limit <= 0 || messages.length <= limit) return [...messages];
+  const firstUserIndex = messages.findIndex((message) => (message as { role?: string }).role === "user");
+  const tail = messages.slice(-limit);
+  if (firstUserIndex >= 0 && firstUserIndex < messages.length - limit) {
+    return [messages[firstUserIndex], ...tail];
+  }
+  return tail;
+}
+
+export function buildTranscript(
+  messages: readonly SessionMessage[],
+  maxTokens: number,
+  options: { maxSegmentTokens?: number } = {},
+): {
   text: string;
   truncated: boolean;
 } {
   const segments = messages.map((message) => ({
     role: (message as { role?: string }).role,
     text: serializeMessage(message),
-  })).filter((segment) => segment.text.trim());
+  })).filter((segment) => segment.text.trim())
+    .map((segment) => (
+      options.maxSegmentTokens && options.maxSegmentTokens > 0
+        ? { ...segment, text: clipTextToTokens(segment.text, options.maxSegmentTokens) }
+        : segment
+    ))
+    .filter((segment) => segment.text.trim());
   if (segments.length === 0) return { text: "", truncated: false };
   const full = segments.map((segment) => segment.text).join("\n\n");
   const totalTokens = estimateTextTokens(full);
@@ -347,11 +390,24 @@ export function createAdvisorCore(
     | { ok: true; ref: string; text: string; stopReason?: string; contextTruncated: boolean; usage?: unknown }
     | { ok: false; error: string; ref?: string };
 
+  type AdvisorResponse = {
+    content?: unknown[];
+    stopReason?: string;
+    errorMessage?: string;
+    usage?: unknown;
+  };
+
+  /** Advisor requests must never be rewritten by the tool-choice guard. */
+  let advisorCallsInFlight = 0;
+
   const runReview = async (ctx: ExtensionContext, params: AdvisorToolArgs, signal?: AbortSignal): Promise<ReviewOutcome> => {
     const resolved = resolveModel(ctx);
     if ("error" in resolved) return { ok: false, error: resolved.error ?? "Advisor unavailable." };
     const settings = config();
-    const messages = ctx.sessionManager.buildSessionProjection().messages;
+    const messages = windowMessages(
+      ctx.sessionManager.buildSessionProjection().messages,
+      settings.contextMessages,
+    );
     const modelWindow = settings.contextWindow ?? resolved.model.contextWindow ?? 128000;
     const configuredOutput = resolved.model.maxTokens && resolved.model.maxTokens > 0
       ? resolved.model.maxTokens
@@ -365,7 +421,7 @@ export function createAdvisorCore(
     const systemTokens = estimateTextTokens(ADVISOR_SYSTEM_PROMPT);
     const promptOverhead = estimateTextTokens(buildAdvisorPrompt("", params));
     const transcriptBudget = Math.max(1024, inputLimit - systemTokens - promptOverhead);
-    const transcript = buildTranscript(messages, transcriptBudget);
+    const transcript = buildTranscript(messages, transcriptBudget, { maxSegmentTokens: settings.maxMessageTokens });
     const prompt = buildAdvisorPrompt(transcript.text, params);
     const inputTokens = systemTokens + estimateTextTokens(prompt);
     const outputFloor = Math.min(configuredOutput, CONTEXT_RESERVE_TOKENS);
@@ -378,23 +434,34 @@ export function createAdvisorCore(
     else parentSignal?.addEventListener("abort", abortFromParent, { once: true });
     const timer = setTimeout(() => controller.abort(new Error("Advisor request timed out")), settings.timeoutMs);
     try {
-      const response = await ctx.modelRegistry.complete(
-        resolved.model,
-        {
-          systemPrompt: ADVISOR_SYSTEM_PROMPT,
-          messages: [{
-            role: "user",
-            content: [{ type: "text", text: prompt }],
-            timestamp: Date.now(),
-          }],
-        },
-        {
-          maxTokens,
-          signal: controller.signal,
-          cacheRetention: "short",
-          sessionId: advisorCacheSessionId(ctx),
-        },
-      );
+      const requestContext = {
+        systemPrompt: ADVISOR_SYSTEM_PROMPT,
+        messages: [{
+          role: "user",
+          content: [{ type: "text", text: prompt }],
+          timestamp: Date.now(),
+        }],
+      };
+      const requestOptions = {
+        maxTokens,
+        signal: controller.signal,
+        cacheRetention: "short" as const,
+        sessionId: advisorCacheSessionId(ctx),
+        ...(settings.reasoning === "off" ? {} : { reasoning: settings.reasoning }),
+      };
+      const registry = ctx.modelRegistry as unknown as {
+        streamSimple?: (model: unknown, context: unknown, options: unknown) => { result: () => Promise<AdvisorResponse> };
+        complete: (model: unknown, context: unknown, options: unknown) => Promise<AdvisorResponse>;
+      };
+      let response: AdvisorResponse;
+      advisorCallsInFlight += 1;
+      try {
+        response = typeof registry.streamSimple === "function"
+          ? await registry.streamSimple(resolved.model, requestContext, requestOptions).result()
+          : await registry.complete(resolved.model, requestContext, requestOptions);
+      } finally {
+        advisorCallsInFlight -= 1;
+      }
       if (response.stopReason === "error") {
         return { ok: false, error: `Advisor unavailable: ${response.errorMessage || "Advisor provider returned an error."}`, ref: resolved.ref };
       }
@@ -413,7 +480,7 @@ export function createAdvisorCore(
           kind: "advisor",
           provider: resolved.model.provider,
           model: resolved.model.id,
-          usage: response.usage,
+          usage: response.usage as Parameters<ExtensionAPI["appendUsage"]>[0]["usage"],
           note: "second-model review",
         });
       }
@@ -443,6 +510,7 @@ export function createAdvisorCore(
     assistantSteps: number;
     finalReviewed: boolean;
     nextDecisionStep: number;
+    forcedTurns: number;
   }
   const states = new Map<string, TaskState>();
   const stateKey = (ctx: ExtensionContext): string => {
@@ -457,7 +525,7 @@ export function createAdvisorCore(
     const key = stateKey(ctx);
     let state = states.get(key);
     if (!state) {
-      state = { hadTools: false, assistantSteps: 0, finalReviewed: false, nextDecisionStep: 0 };
+      state = { hadTools: false, assistantSteps: 0, finalReviewed: false, nextDecisionStep: 0, forcedTurns: 0 };
       states.set(key, state);
     }
     return state;
@@ -468,6 +536,7 @@ export function createAdvisorCore(
     state.assistantSteps = 0;
     state.finalReviewed = false;
     state.nextDecisionStep = 0;
+    state.forcedTurns = 0;
   };
   const adviceText = (text: string): string => {
     const trimmed = text.trim();
@@ -532,6 +601,54 @@ export function createAdvisorCore(
       state.finalReviewed = false;
     }
     return undefined;
+  });
+
+  const toolNameOf = (tool: unknown): string | null => {
+    if (!tool || typeof tool !== "object") return null;
+    const record = tool as { name?: unknown; function?: { name?: unknown } };
+    if (typeof record.name === "string") return record.name;
+    if (record.function && typeof record.function.name === "string") return record.function.name;
+    return null;
+  };
+
+  // Hard constraint: while tools were used and no advisor review succeeded, the model may not
+  // end a turn with plain text; the next request must contain a tool call.
+  pi.on("before_provider_request", (event, ctx) => {
+    const settings = config();
+    if (!settings.enforceToolChoice || !settings.autoReview) return undefined;
+    if (advisorCallsInFlight > 0) return undefined;
+    const state = stateFor(ctx);
+    if (!state.hadTools || state.finalReviewed) return undefined;
+    if (state.forcedTurns >= settings.maxForcedTurns) return undefined;
+    if (!resolveModel(ctx).model) return undefined;
+    const payload = event.payload;
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+    const record = payload as Record<string, unknown>;
+    if (!Array.isArray(record.tools) || record.tools.length === 0) return undefined;
+    const api = String((ctx.model as { api?: unknown } | undefined)?.api ?? "");
+    const advisorToolPresent = record.tools.some((tool) => toolNameOf(tool) === ADVISOR_TOOL);
+    let next: Record<string, unknown> | undefined;
+    if (api === "anthropic-messages" || api === "bedrock-converse-stream") {
+      next = {
+        ...record,
+        tool_choice: advisorToolPresent ? { type: "tool", name: ADVISOR_TOOL } : { type: "any" },
+      };
+    } else if (api === "openai-completions" || api === "mistral-conversations") {
+      next = {
+        ...record,
+        tool_choice: advisorToolPresent ? { type: "function", function: { name: ADVISOR_TOOL } } : "required",
+      };
+    } else if (api === "openai-responses" || api === "azure-openai-responses" || api === "openai-codex-responses") {
+      next = {
+        ...record,
+        tool_choice: advisorToolPresent ? { type: "function", name: ADVISOR_TOOL } : "required",
+      };
+    } else if (api.startsWith("google")) {
+      next = { ...record, tool_config: { function_calling_config: { mode: "ANY" } } };
+    }
+    if (!next) return undefined;
+    state.forcedTurns += 1;
+    return next;
   });
 
   // Past N steps, offer the main model a reminder to decide whether a review is worth it.

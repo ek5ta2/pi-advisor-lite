@@ -8,6 +8,7 @@ import {
   normalizeConfig,
   parseModelRef,
   selectionFromEntries,
+  windowMessages,
 } from "../src/core.ts";
 
 const memoryStore = (value = {}) => {
@@ -45,6 +46,7 @@ function createRuntime(input = {}) {
     provider: "example",
     id: "family/model-a",
     name: "Model A",
+    api: "anthropic-messages",
   };
   const calls = [];
   const uiEvents = [];
@@ -69,22 +71,27 @@ function createRuntime(input = {}) {
         ],
       }),
     },
-    modelRegistry: {
-      find: (provider, id) => provider === model.provider && id === model.id ? model : undefined,
-      hasConfiguredAuth: () => true,
-      getAvailable: () => [model],
-      getProviderDisplayName: () => "Example",
-      complete: async (_model, context, options) => {
-        calls.push({ context, options });
-        return {
-          content: [{ type: "text", text: "Verdict: sound" }],
-          usage: { input: 12, output: 4, totalTokens: 16 },
-          stopReason: "stop",
-        };
-      },
+    modelRegistry: undefined,
+  };
+  const modelRegistry = {
+    find: (provider, id) => provider === model.provider && id === model.id ? model : undefined,
+    hasConfiguredAuth: () => true,
+    getAvailable: () => [model],
+    getProviderDisplayName: () => "Example",
+    complete: async (_model, context, options) => {
+      calls.push({ context, options });
+      return {
+        content: [{ type: "text", text: "Verdict: sound" }],
+        usage: { input: 12, output: 4, totalTokens: 16 },
+        stopReason: "stop",
+      };
     },
   };
-  const core = createAdvisorCore(pi, memoryStore());
+  modelRegistry.streamSimple = (target, context, options) => ({
+    result: () => modelRegistry.complete(target, context, options),
+  });
+  ctx.modelRegistry = modelRegistry;
+  const core = createAdvisorCore(pi, memoryStore(input.config ?? {}));
   return { pi, core, ctx, tool, handlers, appended, calls, uiEvents };
 }
 
@@ -116,7 +123,102 @@ test("config values are normalized", () => {
     timeoutMs: 30000,
     autoReview: true,
     reviewEverySteps: 10,
+    reasoning: "low",
+    contextMessages: 24,
+    maxMessageTokens: 2000,
+    enforceToolChoice: true,
+    maxForcedTurns: 20,
   });
+  const tuned = normalizeConfig({
+    reasoning: "off",
+    contextMessages: 2,
+    maxMessageTokens: 50,
+    enforceToolChoice: false,
+    maxForcedTurns: 9999,
+  });
+  assert.equal(tuned.reasoning, "off");
+  assert.equal(tuned.contextMessages, 4);
+  assert.equal(tuned.maxMessageTokens, 200);
+  assert.equal(tuned.enforceToolChoice, false);
+  assert.equal(tuned.maxForcedTurns, 200);
+  assert.equal(normalizeConfig({ reasoning: "bogus" }).reasoning, "low");
+});
+
+test("advisor context is windowed and per-message clipped", () => {
+  const messages = [
+    { role: "user", content: [{ type: "text", text: "original task" }], timestamp: 1 },
+    ...Array.from({ length: 10 }, (_, index) => ({
+      role: "assistant",
+      content: [{ type: "text", text: `step ${index} ${"x".repeat(400)}` }],
+      timestamp: index + 2,
+    })),
+  ];
+  const windowed = windowMessages(messages, 4);
+  assert.equal(windowed.length, 5);
+  assert.equal(windowed[0], messages[0]);
+  assert.equal(windowed.at(-1), messages.at(-1));
+
+  const transcript = buildTranscript(messages, 100000, { maxSegmentTokens: 30 });
+  assert.equal(transcript.truncated, false);
+  assert.ok(transcript.text.length < messages.length * 400);
+  assert.match(transcript.text, /original task/);
+});
+
+test("advisor reasoning level is forwarded and can be disabled", async () => {
+  const runtime = createRuntime({ config: { reasoning: "off" } });
+  await runtime.tool.execute("call-1", {}, undefined, undefined, runtime.ctx);
+  assert.equal(runtime.calls[0].options.reasoning, undefined);
+
+  const low = createRuntime({ config: { reasoning: "minimal" } });
+  await low.tool.execute("call-1", {}, undefined, undefined, low.ctx);
+  assert.equal(low.calls[0].options.reasoning, "minimal");
+});
+
+test("tool choice is forced until an advisor review succeeds", async () => {
+  const runtime = createRuntime();
+  const payload = { model: "m", tools: [{ name: "codemode" }], messages: [] };
+  assert.equal(runtime.handlers.get("before_provider_request")({ payload }, runtime.ctx), undefined);
+
+  runtime.handlers.get("tool_call")({ toolName: "read" }, runtime.ctx);
+  const forced = runtime.handlers.get("before_provider_request")({ payload }, runtime.ctx);
+  assert.deepEqual(forced.tool_choice, { type: "any" });
+  assert.equal(forced.tools, payload.tools);
+
+  const withAdvisorTool = { ...payload, tools: [{ name: "codemode" }, { name: ADVISOR_TOOL }] };
+  const forcedTool = runtime.handlers.get("before_provider_request")({ payload: withAdvisorTool }, runtime.ctx);
+  assert.deepEqual(forcedTool.tool_choice, { type: "tool", name: ADVISOR_TOOL });
+
+  await runtime.tool.execute("call-1", { draft: "final" }, undefined, undefined, runtime.ctx);
+  assert.equal(runtime.handlers.get("before_provider_request")({ payload }, runtime.ctx), undefined);
+
+  runtime.handlers.get("tool_call")({ toolName: "read" }, runtime.ctx);
+  assert.ok(runtime.handlers.get("before_provider_request")({ payload }, runtime.ctx));
+});
+
+test("tool choice forcing respects caps, settings and advisor calls", async () => {
+  const capped = createRuntime({ config: { maxForcedTurns: 1 } });
+  capped.handlers.get("tool_call")({ toolName: "read" }, capped.ctx);
+  const payload = { tools: [{ name: "codemode" }], messages: [] };
+  assert.ok(capped.handlers.get("before_provider_request")({ payload }, capped.ctx));
+  assert.equal(capped.handlers.get("before_provider_request")({ payload }, capped.ctx), undefined);
+
+  const disabled = createRuntime({ config: { enforceToolChoice: false } });
+  disabled.handlers.get("tool_call")({ toolName: "read" }, disabled.ctx);
+  assert.equal(disabled.handlers.get("before_provider_request")({ payload }, disabled.ctx), undefined);
+
+  const noTools = createRuntime();
+  noTools.handlers.get("tool_call")({ toolName: "read" }, noTools.ctx);
+  assert.equal(noTools.handlers.get("before_provider_request")({ payload: { messages: [] } }, noTools.ctx), undefined);
+
+  const advisorCall = createRuntime();
+  advisorCall.handlers.get("tool_call")({ toolName: "read" }, advisorCall.ctx);
+  let seenDuringAdvisorCall;
+  advisorCall.ctx.modelRegistry.complete = async () => {
+    seenDuringAdvisorCall = advisorCall.handlers.get("before_provider_request")({ payload }, advisorCall.ctx);
+    return { content: [{ type: "text", text: "Verdict: sound" }], stopReason: "stop" };
+  };
+  await advisorCall.tool.execute("call-1", {}, undefined, undefined, advisorCall.ctx);
+  assert.equal(seenDuringAdvisorCall, undefined);
 });
 
 test("trimmed transcripts retain the first request and recent work", () => {
