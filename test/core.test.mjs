@@ -59,6 +59,7 @@ function createRuntime(input = {}) {
     },
     signal: undefined,
     sessionManager: {
+      getSessionId: () => input.sessionId,
       getBranch: () => input.branch ?? [{
         type: "custom",
         customType: SELECTION_ENTRY,
@@ -201,6 +202,25 @@ test("tool choice is forced until an advisor review succeeds", async () => {
 
   runtime.handlers.get("tool_call")({ toolName: "read" }, runtime.ctx);
   assert.ok(runtime.handlers.get("before_provider_request")({ payload }, runtime.ctx));
+});
+
+test("advisor calls in one session do not disable forcing in another session", async () => {
+  const first = createRuntime({ sessionId: "session-a" });
+  const second = createRuntime({ sessionId: "session-b" });
+  first.handlers.get("tool_call")({ toolName: "read" }, first.ctx);
+  second.handlers.get("tool_call")({ toolName: "read" }, second.ctx);
+  const payload = { tools: [{ name: "codemode" }], messages: [] };
+
+  let seenDuringFirstAdvisorCall;
+  first.ctx.modelRegistry.complete = async () => {
+    seenDuringFirstAdvisorCall = first.handlers.get("before_provider_request")({ payload }, first.ctx);
+    return { content: [{ type: "text", text: "Verdict: sound" }], stopReason: "stop" };
+  };
+  const pending = first.tool.execute("call-1", {}, undefined, undefined, first.ctx);
+  const forcedInSecond = second.handlers.get("before_provider_request")({ payload }, second.ctx);
+  assert.deepEqual(forcedInSecond.tool_choice, { type: "any" });
+  await pending;
+  assert.equal(seenDuringFirstAdvisorCall, undefined);
 });
 
 test("tool choice forcing respects caps, settings and advisor calls", async () => {

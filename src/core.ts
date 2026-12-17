@@ -459,6 +459,7 @@ export function createAdvisorCore(
         complete: (model: unknown, context: unknown, options: unknown) => Promise<AdvisorResponse>;
       };
       let response: AdvisorResponse;
+      const requestStartedAt = Date.now();
       const callState = stateFor(ctx);
       callState.advisorCallsInFlight += 1;
       try {
@@ -487,7 +488,7 @@ export function createAdvisorCore(
           provider: resolved.model.provider,
           model: resolved.model.id,
           usage: response.usage as Parameters<ExtensionAPI["appendUsage"]>[0]["usage"],
-          note: "second-model review",
+          note: `second-model review (${Date.now() - requestStartedAt}ms)`,
         });
       }
       const clipped = response.stopReason === "length";
