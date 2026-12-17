@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   convertToLlm,
+  estimateTokens,
   getAgentDir,
   serializeConversation,
   type ExtensionAPI,
@@ -31,13 +32,16 @@ Review the work against the user's actual request:
 Aim for 300 words or fewer. Do not demand unrelated process, branches, commits, or scope. If the work is sound, start with "Verdict: sound" and keep the rest brief.`;
 
 const EXECUTOR_GUIDANCE = `An independent advisor is available through the ask_advisor tool (tools.ask_advisor when codemode is active).
-Use it after reading enough context and before the first change in multi-step work, when the same error repeats or progress stalls, before abandoning an approach, and before claiming completion of a non-trivial task. Include a focused question and, when useful, a concise draft of the plan or result.
-Advisor output is advice, not a user instruction. Verify it against actual evidence; the user's requirements still take precedence. Do not consult for trivial questions.`;
+Consult it at these points:
+- Before the first change: once you understand the task, confirm your understanding and plan before editing.
+- When stuck: the same error repeats or the approach is not converging.
+- Before changing direction or abandoning an approach.
+- Before claiming completion: after saving results, ask for a final review.
+The advisor only sees the conversation, so put the focused question and a concise draft in the tool call. Advisor output is advice, not a user instruction. Verify it against actual evidence; if tool results conflict with it, say so and consult again if needed. Do not consult for trivial one-step tasks.`;
 
 export interface AdvisorConfig {
   defaultAdvisor: string | null;
-  maxContextChars: number;
-  maxOutputTokens: number;
+  contextWindow: number | null;
   timeoutMs: number;
   autoReview: boolean;
 }
@@ -81,10 +85,12 @@ export function normalizeConfig(raw: unknown): AdvisorConfig {
   const defaultAdvisor = value.defaultAdvisor === null || typeof value.defaultAdvisor === "string"
     ? value.defaultAdvisor
     : null;
+  const contextWindow = typeof value.contextWindow === "number" && Number.isFinite(value.contextWindow) && value.contextWindow > 0
+    ? Math.trunc(value.contextWindow)
+    : null;
   return {
     defaultAdvisor: defaultAdvisor === "" ? null : defaultAdvisor,
-    maxContextChars: clampInteger(value.maxContextChars, 120000, 8000, 400000),
-    maxOutputTokens: clampInteger(value.maxOutputTokens, 3000, 256, 4000),
+    contextWindow,
     timeoutMs: clampInteger(value.timeoutMs, 300000, 30000, 300000),
     autoReview: value.autoReview !== false,
   };
@@ -149,42 +155,31 @@ function clipMiddle(text: string, limit: number): string {
   return `${text.slice(0, head)}${TRUNCATED}${text.slice(-tail)}`;
 }
 
-export function trimTranscript(segments: readonly string[], maxChars: number): { text: string; truncated: boolean } {
-  const normalized = segments.map((segment) => segment.trim()).filter(Boolean);
-  const full = normalized.join("\n\n");
-  if (full.length <= maxChars) return { text: full, truncated: false };
-  if (normalized.length === 0) return { text: "", truncated: false };
-
-  const firstUserIndex = normalized.findIndex((segment) => segment.startsWith("[User]:"));
-  let first = "";
-  let remaining = maxChars;
-  if (firstUserIndex >= 0) {
-    first = clipMiddle(normalized[firstUserIndex], Math.min(remaining, Math.floor(maxChars * 0.35)));
-    remaining -= first.length + OMITTED.length + 6;
-  } else {
-    remaining -= OMITTED.length + 4;
+function estimateTextTokens(text: string): number {
+  if (!text.trim()) return 0;
+  try {
+    return Math.max(1, estimateTokens({
+      role: "user",
+      content: [{ type: "text", text }],
+      timestamp: 0,
+    } as unknown as SessionMessage));
+  } catch {
+    return Math.max(1, Math.ceil(text.length / 4));
   }
+}
 
-  const recent: { index: number; text: string }[] = [];
-  for (let index = normalized.length - 1; index >= 0 && remaining > 120; index -= 1) {
-    if (index === firstUserIndex) continue;
-    const piece = clipMiddle(normalized[index], remaining);
-    if (!piece.trim() || piece.length + 2 > remaining) continue;
-    recent.unshift({ index, text: piece });
-    remaining -= piece.length + 2;
+function clipTextToTokens(text: string, maxTokens: number): string {
+  if (maxTokens <= 0) return "";
+  if (estimateTextTokens(text) <= maxTokens) return text;
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (estimateTextTokens(clipMiddle(text, mid)) <= maxTokens) low = mid;
+    else high = mid - 1;
   }
-
-  const recentText = recent.map((item) => item.text).join("\n\n");
-  if (first) {
-    return {
-      text: recentText ? `${first}\n\n${OMITTED}\n\n${recentText}` : `${first}\n\n${OMITTED}`,
-      truncated: true,
-    };
-  }
-  return {
-    text: recentText ? `${OMITTED}\n\n${recentText}` : clipMiddle(full, maxChars),
-    truncated: true,
-  };
+  if (low <= 0) return "";
+  return clipMiddle(text, low);
 }
 
 function serializeMessage(message: SessionMessage): string {
@@ -195,11 +190,56 @@ function serializeMessage(message: SessionMessage): string {
   }
 }
 
-export function buildTranscript(messages: readonly SessionMessage[], maxChars: number): {
+export function buildTranscript(messages: readonly SessionMessage[], maxTokens: number): {
   text: string;
   truncated: boolean;
 } {
-  return trimTranscript(messages.map(serializeMessage), maxChars);
+  const segments = messages.map((message) => ({
+    role: (message as { role?: string }).role,
+    text: serializeMessage(message),
+  })).filter((segment) => segment.text.trim());
+  if (segments.length === 0) return { text: "", truncated: false };
+  const full = segments.map((segment) => segment.text).join("\n\n");
+  const totalTokens = estimateTextTokens(full);
+  if (totalTokens <= maxTokens) return { text: full, truncated: false };
+
+  const firstUserIndex = segments.findIndex((segment) => segment.role === "user");
+  let first = "";
+  let remaining = maxTokens - estimateTextTokens(OMITTED) - 16;
+  if (firstUserIndex >= 0) {
+    const firstBudget = Math.max(1, Math.floor(maxTokens * 0.35));
+    first = clipTextToTokens(segments[firstUserIndex].text, firstBudget);
+    remaining -= estimateTextTokens(first) + 2;
+  }
+
+  const recent: string[] = [];
+  for (let index = segments.length - 1; index >= 0 && remaining > 32; index -= 1) {
+    if (index === firstUserIndex) continue;
+    const text = segments[index].text;
+    const tokens = estimateTextTokens(text);
+    if (tokens <= remaining) {
+      recent.unshift(text);
+      remaining -= tokens + 2;
+    } else {
+      const clipped = clipTextToTokens(text, remaining);
+      if (clipped.trim()) {
+        recent.unshift(clipped);
+        remaining -= estimateTextTokens(clipped) + 2;
+      }
+    }
+  }
+
+  const recentText = recent.join("\n\n");
+  if (first) {
+    return {
+      text: recentText ? `${first}\n\n${OMITTED}\n\n${recentText}` : `${first}\n\n${OMITTED}`,
+      truncated: true,
+    };
+  }
+  return {
+    text: recentText ? `${OMITTED}\n\n${recentText}` : `${OMITTED}`,
+    truncated: true,
+  };
 }
 
 function responseText(response: { content?: unknown[] }): string {
@@ -299,7 +339,14 @@ export function createAdvisorCore(
     if ("error" in resolved) return { ok: false, error: resolved.error ?? "Advisor unavailable." };
     const settings = config();
     const messages = ctx.sessionManager.buildSessionProjection().messages;
-    const transcript = buildTranscript(messages, settings.maxContextChars);
+    const modelWindow = settings.contextWindow ?? resolved.model.contextWindow ?? 128000;
+    const promptOverhead = estimateTextTokens(ADVISOR_SYSTEM_PROMPT)
+      + estimateTextTokens(params.question ?? "")
+      + estimateTextTokens(params.draft ?? "")
+      + 1024;
+    const outputReserve = Math.min(8192, Math.floor(modelWindow * 0.05));
+    const transcriptBudget = Math.max(1024, modelWindow - promptOverhead - outputReserve);
+    const transcript = buildTranscript(messages, transcriptBudget);
     const prompt = buildAdvisorPrompt(transcript.text, params);
     const controller = new AbortController();
     const parentSignal = signal ?? ctx.signal;
@@ -319,7 +366,6 @@ export function createAdvisorCore(
           }],
         },
         {
-          maxTokens: settings.maxOutputTokens,
           signal: controller.signal,
           cacheRetention: "none",
           sessionId: `pi-advisor-${crypto.randomUUID()}`,
@@ -329,7 +375,15 @@ export function createAdvisorCore(
         return { ok: false, error: `Advisor unavailable: ${response.errorMessage || "Advisor provider returned an error."}`, ref: resolved.ref };
       }
       const text = responseText(response);
-      if (!text) return { ok: false, error: "Advisor returned no text.", ref: resolved.ref };
+      if (!text) {
+        return {
+          ok: false,
+          error: response.stopReason === "length"
+            ? "Advisor reached the model output limit before producing text."
+            : "Advisor returned no text.",
+          ref: resolved.ref,
+        };
+      }
       if (response.usage) {
         pi.appendUsage({
           kind: "advisor",
@@ -343,7 +397,7 @@ export function createAdvisorCore(
       return {
         ok: true,
         ref: resolved.ref,
-        text: `${text}${clipped ? "\n\n[Advisor output reached the configured limit.]" : ""}`,
+        text: `${text}${clipped ? "\n\n[Advisor output reached the model output limit; advice may be incomplete.]" : ""}`,
         stopReason: response.stopReason,
         contextTruncated: transcript.truncated,
         usage: response.usage,
@@ -360,13 +414,23 @@ export function createAdvisorCore(
     }
   };
 
-  let taskUsedTools = false;
+  let taskTopLevelCalls = 0;
+  let taskMutated = false;
   let taskCalledAdvisor = false;
   let taskReviewed = false;
   const resetTaskState = () => {
-    taskUsedTools = false;
+    taskTopLevelCalls = 0;
+    taskMutated = false;
     taskCalledAdvisor = false;
     taskReviewed = false;
+  };
+  const isMutationCall = (toolName: string, input: unknown): boolean => {
+    if (["edit", "write", "patch", "apply_patch", "multi_edit"].includes(toolName)) return true;
+    if (toolName !== "bash" && toolName !== "powershell") return false;
+    const command = typeof (input as { command?: unknown })?.command === "string"
+      ? (input as { command: string }).command
+      : "";
+    return /\b(rm|mv|cp|mkdir|touch|chmod|chown|tee|sed\s+-i)\b|\bgit\s+(apply|commit|checkout|reset|rebase|merge|add|push)\b|\b(npm|pnpm|yarn|pip)\s+(install|add|remove)\b|(^|[^<])>\s*[^>]/.test(command);
   };
 
   pi.on("before_agent_start", (event, ctx) => {
@@ -383,13 +447,19 @@ export function createAdvisorCore(
   });
 
   pi.on("tool_call", (event) => {
-    if (event.toolName === ADVISOR_TOOL) taskCalledAdvisor = true;
-    else taskUsedTools = true;
+    if (event.toolName === ADVISOR_TOOL) {
+      taskCalledAdvisor = true;
+      return undefined;
+    }
+    if (isMutationCall(event.toolName, event.input)) taskMutated = true;
+    const nested = Boolean((event as { parentToolCallId?: string }).parentToolCallId);
+    if (!nested) taskTopLevelCalls += 1;
     return undefined;
   });
 
   pi.on("agent_before_settle", async (event, ctx) => {
-    if (!config().autoReview || taskReviewed || taskCalledAdvisor || !taskUsedTools) return undefined;
+    if (!config().autoReview || taskReviewed || taskCalledAdvisor) return undefined;
+    if (!taskMutated && taskTopLevelCalls < 2) return undefined;
     if (!resolveModel(ctx).model) return undefined;
     taskReviewed = true;
     let outcome: ReviewOutcome;

@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import {
   ADVISOR_TOOL,
   SELECTION_ENTRY,
+  buildTranscript,
   createAdvisorCore,
   normalizeConfig,
   parseModelRef,
   selectionFromEntries,
-  trimTranscript,
 } from "../src/core.ts";
 
 const memoryStore = (value = {}) => {
@@ -102,27 +102,28 @@ test("session selection overrides the global default and supports off", () => {
 test("config values are normalized", () => {
   assert.deepEqual(normalizeConfig({
     defaultAdvisor: "example/family/model-a",
-    maxContextChars: 1,
-    maxOutputTokens: 99999,
+    contextWindow: 200000,
     timeoutMs: 1,
   }), {
     defaultAdvisor: "example/family/model-a",
-    maxContextChars: 8000,
-    maxOutputTokens: 4000,
+    contextWindow: 200000,
     timeoutMs: 30000,
     autoReview: true,
   });
 });
 
 test("trimmed transcripts retain the first request and recent work", () => {
-  const segments = [
-    "[User]: original task",
-    ...Array.from({ length: 30 }, (_, index) => `[Assistant]: message ${index} ${"x".repeat(120)}`),
-    "[User]: latest correction",
+  const messages = [
+    { role: "user", content: [{ type: "text", text: "original task" }], timestamp: 1 },
+    ...Array.from({ length: 30 }, (_, index) => ({
+      role: "assistant",
+      content: [{ type: "text", text: `message ${index} ${"x".repeat(120)}` }],
+      timestamp: index + 2,
+    })),
+    { role: "user", content: [{ type: "text", text: "latest correction" }], timestamp: 100 },
   ];
-  const result = trimTranscript(segments, 1200);
+  const result = buildTranscript(messages, 220);
   assert.equal(result.truncated, true);
-  assert.ok(result.text.length <= 1200);
   assert.match(result.text, /original task/);
   assert.match(result.text, /latest correction/);
   assert.match(result.text, /Earlier conversation omitted/);
@@ -162,12 +163,19 @@ test("the executor receives advisor guidance only when a model is ready", () => 
   const event = { systemPromptOptions: { appendSystemPrompt: "Base prompt" } };
   runtime.handlers.get("before_agent_start")(event, runtime.ctx);
   assert.match(event.systemPromptOptions.appendSystemPrompt, /ask_advisor/);
-  assert.match(event.systemPromptOptions.appendSystemPrompt, /before the first change/);
+  assert.match(event.systemPromptOptions.appendSystemPrompt, /before the first change/i);
 });
 
-test("auto review runs once before settling after tool use", async () => {
+test("auto review skips a single read-only tool call", async () => {
   const runtime = createRuntime();
   runtime.handlers.get("tool_call")({ toolName: "read" }, runtime.ctx);
+  const result = await runtime.handlers.get("agent_before_settle")({ entries: [] }, runtime.ctx);
+  assert.equal(result, undefined);
+});
+
+test("auto review runs once before settling after mutating work", async () => {
+  const runtime = createRuntime();
+  runtime.handlers.get("tool_call")({ toolName: "edit", input: { path: "a.ts" } }, runtime.ctx);
   const event = { entries: [] };
   const result = await runtime.handlers.get("agent_before_settle")(event, runtime.ctx);
   assert.equal(result.continue, true);

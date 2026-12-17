@@ -6,7 +6,7 @@
 
 - 顾问只读取当前会话，不带工具，不能修改文件或执行命令。
 - 顾问建议作为工具结果返回主模型，由主模型决定是否采纳。
-- 任务使用过工具且未手动咨询顾问时，结束前会自动审查一次，把结论交回主模型并在回复中说明。
+- 主模型在动手前、卡住时、换方向前和准备完成时收到咨询指引；任务有写入或多个工具调用且未手动咨询时，结束前自动审查一次。
 - 支持 codemode；启用后通过 `tools.ask_advisor` 调用。
 - Pi Web 输入区下方显示可点击的“顾问 · 模型名”按钮。
 - 点击按钮或执行 `/advisor-model` 可打开模型选择器。
@@ -52,17 +52,16 @@ return await tools.ask_advisor({
 ```json
 {
   "defaultAdvisor": "provider/family/model-name",
-  "maxContextChars": 120000,
-  "maxOutputTokens": 3000,
+  "contextWindow": null,
   "timeoutMs": 300000,
   "autoReview": true
 }
 ```
 
-- `maxContextChars`：发送给顾问的对话字符上限；超限时保留最初用户任务和最近对话。
-- `maxOutputTokens`：顾问输出上限。
+- `contextWindow`：可选的顾问上下文 token 上限；留空或 `null` 时使用顾问模型的上下文窗口。超限时保留首条用户消息和最近对话，中间标明省略。
 - `timeoutMs`：单次顾问请求超时，最长 300000 毫秒。
-- `autoReview`：默认开启；设为 `false` 后只保留主模型主动调用 `ask_advisor`。
+- `autoReview`：默认开启；任务有写入或多个工具调用且主模型未主动咨询时，结束前审查一次。设为 `false` 后只保留主模型主动调用 `ask_advisor`。
+- 顾问输出不设固定 token 上限，使用顾问模型的输出上限；达到上限时返回已写出的建议并注明可能截断。
 
 ## 结构
 
