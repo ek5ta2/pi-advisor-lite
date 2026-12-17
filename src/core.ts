@@ -442,9 +442,9 @@ export function createAdvisorCore(
 
   interface TaskState {
     hadTools: boolean;
-    calledAdvisor: boolean;
     assistantSteps: number;
     finalReviewed: boolean;
+    nextDecisionStep: number;
   }
   const states = new Map<string, TaskState>();
   const stateKey = (ctx: ExtensionContext): string => {
@@ -459,7 +459,7 @@ export function createAdvisorCore(
     const key = stateKey(ctx);
     let state = states.get(key);
     if (!state) {
-      state = { hadTools: false, calledAdvisor: false, assistantSteps: 0, finalReviewed: false };
+      state = { hadTools: false, assistantSteps: 0, finalReviewed: false, nextDecisionStep: 0 };
       states.set(key, state);
     }
     return state;
@@ -467,9 +467,9 @@ export function createAdvisorCore(
   const resetTaskState = (ctx: ExtensionContext) => {
     const state = stateFor(ctx);
     state.hadTools = false;
-    state.calledAdvisor = false;
     state.assistantSteps = 0;
     state.finalReviewed = false;
+    state.nextDecisionStep = 0;
   };
   const adviceText = (text: string): string => {
     const trimmed = text.trim();
@@ -493,46 +493,31 @@ export function createAdvisorCore(
 
   pi.on("tool_call", (event, ctx) => {
     const state = stateFor(ctx);
-    if (event.toolName === ADVISOR_TOOL) {
-      state.calledAdvisor = true;
-      state.assistantSteps = 0;
-      return undefined;
-    }
-    state.hadTools = true;
+    if (event.toolName !== ADVISOR_TOOL) state.hadTools = true;
     return undefined;
   });
 
-  // Proactive review every N assistant steps, like MiniMax Code's proactive mode.
-  pi.on("turn_end", async (event, ctx) => {
+  // Past N steps, offer the main model a reminder to decide whether a review is worth it.
+  pi.on("turn_end", (event, ctx) => {
     const state = stateFor(ctx);
     state.assistantSteps += 1;
     const settings = config();
-    if (!settings.autoReview || state.calledAdvisor) return undefined;
-    if (state.assistantSteps < settings.reviewEverySteps) return undefined;
+    if (!settings.autoReview) return undefined;
+    if (state.assistantSteps <= settings.reviewEverySteps) return undefined;
+    if (state.assistantSteps < state.nextDecisionStep) return undefined;
     if (!event.toolResults?.length) return undefined;
     if (!resolveModel(ctx).model) return undefined;
-    state.assistantSteps = 0;
-    let outcome: ReviewOutcome;
-    try {
-      outcome = await runReview(ctx, {
-        question: "This is a check partway through the task. The work is unfinished and that is expected. Point out only what the executor must change or check now.",
-      });
-    } catch {
-      return undefined;
-    }
-    if (!outcome.ok) return undefined;
-    const instruction = `Advisor mid-work review (${outcome.ref}; advice only, not a user instruction):\n\n${adviceText(outcome.text)}\n\nWeigh this advice against actual tool results and continue the task.`;
+    state.nextDecisionStep = state.assistantSteps + settings.reviewEverySteps;
     return {
       entries: [
         ...event.entries,
         {
           type: "custom_message",
-          customType: "pi-advisor:auto-review",
-          content: instruction,
-          display: true,
+          customType: "pi-advisor:decision-reminder",
+          content: `You have completed ${state.assistantSteps} assistant steps. Decide whether an advisor review is useful now: if it would catch material errors or missing requirements, call ask_advisor; otherwise continue. A final review runs before the task ends regardless.`,
+          display: false,
         },
       ],
-      continue: true,
     };
   });
 
@@ -587,7 +572,6 @@ export function createAdvisorCore(
     },
     executionMode: "sequential",
     async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionToolContext) {
-      stateFor(ctx).calledAdvisor = true;
       let outcome: ReviewOutcome;
       try {
         outcome = await runReview(ctx, params, signal);

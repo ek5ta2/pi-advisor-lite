@@ -189,16 +189,17 @@ test("final fallback still runs after a manual advisor call", async () => {
   assert.match(result.entries[0].content, /Verdict: sound/);
 });
 
-test("proactive review runs every 10 assistant steps", async () => {
+test("decision reminder starts only after 10 assistant steps", () => {
   const runtime = createRuntime();
   runtime.handlers.get("tool_call")({ toolName: "read" }, runtime.ctx);
   const event = { entries: [], toolResults: [{ id: "r1" }] };
-  for (let step = 1; step < 10; step += 1) {
-    assert.equal(await runtime.handlers.get("turn_end")(event, runtime.ctx), undefined);
+  for (let step = 1; step <= 10; step += 1) {
+    assert.equal(runtime.handlers.get("turn_end")(event, runtime.ctx), undefined);
   }
-  const result = await runtime.handlers.get("turn_end")(event, runtime.ctx);
-  assert.equal(result.continue, true);
+  const result = runtime.handlers.get("turn_end")(event, runtime.ctx);
   assert.equal(result.entries.length, 1);
   assert.equal(result.entries[0].type, "custom_message");
-  assert.match(result.entries[0].content, /Verdict: sound/);
+  assert.equal(result.entries[0].customType, "pi-advisor:decision-reminder");
+  assert.match(result.entries[0].content, /call ask_advisor/);
+  assert.equal(runtime.calls.length, 0);
 });
