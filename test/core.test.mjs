@@ -211,6 +211,24 @@ test("ask_advisor as the last action is the final review and skips a duplicate s
   assert.equal(runtime.calls.length, 1);
 });
 
+test("failed advisor call does not suppress the settle fallback", async () => {
+  const runtime = createRuntime();
+  const originalComplete = runtime.ctx.modelRegistry.complete;
+  let attempts = 0;
+  runtime.ctx.modelRegistry.complete = async (...args) => {
+    attempts += 1;
+    if (attempts === 1) throw new Error("advisor down");
+    return originalComplete(...args);
+  };
+  runtime.handlers.get("tool_call")({ toolName: "read" }, runtime.ctx);
+  const toolResult = await runtime.tool.execute("call-1", { draft: "final" }, undefined, undefined, runtime.ctx);
+  assert.equal(toolResult.details.ok, false);
+  const settle = await runtime.handlers.get("agent_before_settle")({ entries: [] }, runtime.ctx);
+  assert.equal(settle.continue, true);
+  assert.match(settle.entries[0].content, /Verdict: sound/);
+  assert.equal(attempts, 2);
+});
+
 test("tool work after an advisor call still gets a final fallback review", async () => {
   const runtime = createRuntime();
   runtime.handlers.get("tool_call")({ toolName: "read" }, runtime.ctx);

@@ -631,12 +631,13 @@ export function createAdvisorCore(
       try {
         outcome = await runReview(ctx, params, signal);
       } catch (error) {
+        state.finalReviewed = false;
         throw error;
       } finally {
         clearInterval(progressTimer);
         progress.stop();
-        state.finalReviewed = true;
       }
+      state.finalReviewed = outcome.ok;
       if (!outcome.ok) {
         return {
           content: [{ type: "text", text: `${outcome.error}\nContinue with your own judgment.` }],
