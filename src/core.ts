@@ -17,6 +17,9 @@ export const SELECTION_ENTRY = "pi-advisor:selection";
 const CONFIG_FILE = "pi-advisor.json";
 const OMITTED = "[Earlier conversation omitted for the advisor context.]";
 const TRUNCATED = "\n...[middle omitted]...\n";
+const CONTEXT_INPUT_RATIO = 0.95;
+const CONTEXT_RESERVE_TOKENS = 16384;
+const CONTEXT_SAFETY_MARGIN_TOKENS = 2048;
 
 export const ADVISOR_SYSTEM_PROMPT = `You are an independent advisor reviewing another coding agent's conversation.
 You have no tools: you cannot read files, run commands, browse, or modify anything. Use only the supplied conversation and never invent evidence.
@@ -340,14 +343,24 @@ export function createAdvisorCore(
     const settings = config();
     const messages = ctx.sessionManager.buildSessionProjection().messages;
     const modelWindow = settings.contextWindow ?? resolved.model.contextWindow ?? 128000;
-    const promptOverhead = estimateTextTokens(ADVISOR_SYSTEM_PROMPT)
-      + estimateTextTokens(params.question ?? "")
-      + estimateTextTokens(params.draft ?? "")
-      + 1024;
-    const outputReserve = Math.min(8192, Math.floor(modelWindow * 0.05));
-    const transcriptBudget = Math.max(1024, modelWindow - promptOverhead - outputReserve);
+    const configuredOutput = resolved.model.maxTokens && resolved.model.maxTokens > 0
+      ? resolved.model.maxTokens
+      : CONTEXT_RESERVE_TOKENS;
+    const effectiveOutput = Math.min(configuredOutput, CONTEXT_RESERVE_TOKENS);
+    const inputLimit = Math.max(1024, Math.min(
+      Math.floor(modelWindow * CONTEXT_INPUT_RATIO),
+      modelWindow - CONTEXT_RESERVE_TOKENS,
+      modelWindow - effectiveOutput - CONTEXT_SAFETY_MARGIN_TOKENS,
+    ));
+    const systemTokens = estimateTextTokens(ADVISOR_SYSTEM_PROMPT);
+    const promptOverhead = estimateTextTokens(buildAdvisorPrompt("", params));
+    const transcriptBudget = Math.max(1024, inputLimit - systemTokens - promptOverhead);
     const transcript = buildTranscript(messages, transcriptBudget);
     const prompt = buildAdvisorPrompt(transcript.text, params);
+    const inputTokens = systemTokens + estimateTextTokens(prompt);
+    const outputFloor = Math.min(configuredOutput, CONTEXT_RESERVE_TOKENS);
+    const remainingOutput = modelWindow - inputTokens - CONTEXT_SAFETY_MARGIN_TOKENS;
+    const maxTokens = Math.min(configuredOutput, Math.max(outputFloor, remainingOutput));
     const controller = new AbortController();
     const parentSignal = signal ?? ctx.signal;
     const abortFromParent = () => controller.abort(parentSignal?.reason);
@@ -366,6 +379,7 @@ export function createAdvisorCore(
           }],
         },
         {
+          maxTokens,
           signal: controller.signal,
           cacheRetention: "none",
           sessionId: `pi-advisor-${crypto.randomUUID()}`,
